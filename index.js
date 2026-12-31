@@ -1231,9 +1231,10 @@ class InseBot {
     const wait = cfg.waitForHumanMs ?? 45000;
     if (!(wait > 0)) return 0;
     if (!intent || intent.command || intent.escalation || intent.repeated) return 0;
-    // Solo consultas abiertas a la comunidad; los pedidos propios (perfil,
-    // voltios, registrar, oferta) y las órdenes se atienden de inmediato.
-    if (!['technical_question', 'provider_search'].includes(intent.intent)) return 0;
+    // Solo consultas técnicas abiertas a la comunidad. La búsqueda de proveedor
+    // tiene reglas explícitas propias (matchmaking inmediato, contacto solo por
+    // DM) y no se difiere; perfil, voltios, registrar, oferta y órdenes tampoco.
+    if (intent.intent !== 'technical_question') return 0;
     return wait;
   }
 

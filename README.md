@@ -26,15 +26,17 @@ grupos, hace matchmaking comercial y mantiene un directorio de proveedores verif
   conversaciones entre miembros, aplica cooldown por usuario y límite de respuestas por chat
   (`INTENT_*`), y sigue la conversación de quien acaba de recibir respuesta. Los comandos
   `!...` siguen disponibles como atajo opcional.
-- **Espera y aprendizaje por intención**: en grupos, antes de contestar una consulta abierta
-  espera un tiempo configurable (`INTENT_WAIT_HUMAN_MS`, 45 s por defecto) para que
+- **Espera y aprendizaje por intención**: en grupos, antes de contestar una consulta técnica
+  abierta espera un tiempo configurable (`INTENT_WAIT_HUMAN_MS`, 45 s por defecto) para que
   respondan los humanos: si alguien del grupo contesta, el bot se queda callado y aprende a
   esperar (`wait_for_human`); si el autor insiste/repite o reclama que nadie responde, o
   nadie contesta al vencer la espera, responde y aprende que ese patrón requiere respuesta
   (`must_respond`); si le dicen que no correspondía intervenir ("no te pregunté", "era para
   ti"), guarda silencio y aprende a abstenerse en ese tema (`suppress`). Las señales se
   acumulan en SQLite (tabla `intent_learning`) y ajustan la confianza del enrutador en
-  sesiones futuras (`INTENT_LEARNING=1` para activarlo, `0` lo desactiva).
+  sesiones futuras (`INTENT_LEARNING=1` para activarlo, `0` lo desactiva). La búsqueda de
+  proveedor no entra en esa espera: mantiene sus reglas explícitas de matchmaking
+  (detección por patrones propios, respuesta inmediata y contacto solo por DM).
 - **Contextos múltiples y cierre de temas**: en grupos el bot separa los mensajes en hilos
   de tema por palabras clave (`context.js`) aunque las conversaciones estén intercaladas y
   sin orden; responde solo con el contexto puntual del hilo relacionado, corta la

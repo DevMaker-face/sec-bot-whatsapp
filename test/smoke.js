@@ -1086,6 +1086,22 @@ async function main() {
     assert.strictEqual(cBot.isIntentContinuation(GROUP_JID, USER_B, 'th-1', '¿y el cable?'), false, 'Otro usuario no es continuación');
   });
 
+  await test('búsqueda de proveedor respeta sus reglas explícitas: inmediata y contacto solo por DM', async () => {
+    const pSock = new FakeSock();
+    const pBot = new InseBot({ db, config: waitConfig(5000), logger: pino({ level: 'silent' }) });
+    pBot.sock = pSock;
+    pBot.refreshBotJids();
+
+    await pBot.handleIncoming(groupMsg(USER_B, 'Necesito un electricista en Valparaíso'));
+    const pending = pBot.pendingIntents.get(GROUP_JID);
+    assert.ok(!pending || pending.size === 0, 'La búsqueda de proveedor no debe quedar en espera');
+    const groupTexts = textsSentTo(pSock, GROUP_JID).join('\n');
+    assert.ok(groupTexts.includes('privado'), 'No avisó por privado en el grupo: ' + groupTexts);
+    assert.ok(!groupTexts.includes('ElectroAna SpA'), 'Se filtró el contacto en el grupo');
+    const dm = textsSentTo(pSock, USER_B).join('\n');
+    assert.ok(dm.includes('ElectroAna SpA'), 'El contacto no llegó por DM: ' + dm);
+  });
+
   // -------------------------------------------------------------------------
   section('Motor de IA con cliente simulado (sin red)');
   // -------------------------------------------------------------------------
