@@ -247,6 +247,15 @@ CREATE TABLE IF NOT EXISTS intent_learning (
   UNIQUE(scope, pattern, signal)
 );
 CREATE INDEX IF NOT EXISTS idx_intent_learning_scope ON intent_learning(scope);
+
+CREATE TABLE IF NOT EXISTS tracked_groups (
+  chat_id TEXT NOT NULL UNIQUE,
+  subject TEXT NOT NULL DEFAULT 'Sin nombre',
+  participant_count INTEGER DEFAULT 0,
+  joined_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  last_activity TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tracked_groups_chat ON tracked_groups(chat_id);
 `;
 
 // ---------------------------------------------------------------------------
@@ -776,6 +785,52 @@ class Database {
       users: users.c || 0,
       intentSignals: intentSignals.c || 0
     };
+  }
+
+  // ------------------------- Grupos rastreados -------------------------
+
+  async upsertTrackedGroup({ chatId, subject, participantCount = null }) {
+    this._assertReady();
+    if (!chatId) return null;
+    const existing = await this._get('SELECT * FROM tracked_groups WHERE chat_id = ?', [chatId]);
+    const now = new Date().toISOString();
+    const count = participantCount != null ? Number(participantCount) : (existing ? existing.participant_count : 0);
+    if (existing) {
+      await this._run(
+        `UPDATE tracked_groups
+           SET subject = COALESCE(?, subject),
+               participant_count = ?,
+               last_activity = ?
+         WHERE chat_id = ?`,
+        [subject || existing.subject, count, now, chatId]
+      );
+    } else {
+      await this._run(
+        `INSERT INTO tracked_groups (chat_id, subject, participant_count, joined_at, last_activity)
+           VALUES (?, ?, ?, ?, ?)`,
+        [chatId, subject || 'Sin nombre', count, now, now]
+      );
+    }
+    return this.getTrackedGroup(chatId);
+  }
+
+  async getTrackedGroup(chatId) {
+    this._assertReady();
+    return this._get('SELECT * FROM tracked_groups WHERE chat_id = ?', [chatId]);
+  }
+
+  async listTrackedGroups() {
+    this._assertReady();
+    return this._all('SELECT * FROM tracked_groups ORDER BY last_activity DESC');
+  }
+
+  async updateTrackedGroupActivity(chatId) {
+    this._assertReady();
+    if (!chatId) return;
+    await this._run(
+      `UPDATE tracked_groups SET last_activity = CURRENT_TIMESTAMP WHERE chat_id = ?`,
+      [chatId]
+    );
   }
 }
 

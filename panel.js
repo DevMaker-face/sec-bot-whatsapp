@@ -665,7 +665,7 @@ function createPanelServer({
         const b = resolveBot();
         let groups = [];
         if (b && typeof b.getParticipatingGroups === 'function') {
-          groups = b.getParticipatingGroups();
+          groups = await b.getParticipatingGroups();
         }
         sendJson(res, 200, { ok: true, groups, count: groups.length });
         return;

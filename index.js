@@ -430,6 +430,8 @@ class InseBot {
       if (!gemini.isConfigured()) {
         this.logger.warn('GEMINI_API_KEY no configurada: las respuestas técnicas de IA no estarán disponibles hasta configurarla en .env');
       }
+      // Obtener todos los grupos donde está el bot y registrarlos en la base de datos
+      void this.syncTrackedGroups().catch((err) => this.logger.debug({ err: err?.message }, 'No se pudieron sincronizar grupos'));
       return;
     }
 
@@ -2373,7 +2375,7 @@ class InseBot {
     return pending;
   }
 
-  /** Registra un grupo donde participa el bot (detectado automáticamente). */
+  /** Registra un grupo donde participa el bot (detectado automáticamente) y lo persiste en DB. */
   trackGroup(chatId, subject, participantCount = null) {
     const now = Date.now();
     const prev = this.groupsTracker.get(chatId);
@@ -2383,14 +2385,58 @@ class InseBot {
       joinedAt: prev ? prev.joinedAt : now,
       lastActivity: now
     });
+    // Persistir en base de datos (no bloqueante)
+    void this.db.upsertTrackedGroup({
+      chatId,
+      subject: subject || 'Sin nombre',
+      participantCount
+    }).catch(() => { /* no crítico */ });
   }
 
-  /** Devuelve todos los grupos donde participa el bot (rastreado automáticamente). */
-  getParticipatingGroups() {
-    return Array.from(this.groupsTracker.entries()).map(([chatId, info]) => ({
-      id: chatId,
-      ...info
-    }));
+  /** Devuelve todos los grupos donde participa el bot (desde la base de datos). */
+  async getParticipatingGroups() {
+    try {
+      const rows = await this.db.listTrackedGroups();
+      return rows.map((g) => ({
+        id: g.chat_id,
+        subject: g.subject,
+        participantCount: g.participant_count,
+        joinedAt: g.joined_at,
+        lastActivity: g.last_activity
+      }));
+    } catch (_) {
+      // Fallback a tracker en memoria si la DB falla
+      return Array.from(this.groupsTracker.entries()).map(([chatId, info]) => ({
+        id: chatId,
+        ...info
+      }));
+    }
+  }
+
+  /** Sincroniza todos los grupos de WhatsApp con la base de datos (llamado al conectar). */
+  async syncTrackedGroups() {
+    if (!this.sock) return;
+    try {
+      const all = await this.sock.groupFetchAllMetadata();
+      const groups = Object.entries(all || {});
+      for (const [jid, meta] of groups) {
+        if (!jid || !jid.endsWith('@g.us')) continue;
+        await this.db.upsertTrackedGroup({
+          chatId: jid,
+          subject: meta?.subject || 'Sin nombre',
+          participantCount: meta?.participants?.length ?? null
+        });
+        this.groupsTracker.set(jid, {
+          subject: meta?.subject || 'Sin nombre',
+          participantCount: meta?.participants?.length ?? null,
+          joinedAt: Date.now(),
+          lastActivity: Date.now()
+        });
+      }
+      this.logger.info({ count: groups.length }, 'Grupos sincronizados desde WhatsApp');
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'No se pudo obtener la lista de grupos de WhatsApp');
+    }
   }
 
   // ---------- Onboarding de nuevos miembros ----------
