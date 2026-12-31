@@ -308,6 +308,7 @@
     logs: [],
     groups: [],
     onboardingPending: [],
+    allowedGroupsOptions: [],
     tab: 'overview',
     refreshTimer: null
   };
@@ -473,6 +474,29 @@
         let input = '';
         if (item.type === 'bool') {
           input = '<label class="switch"><input type="checkbox" id="' + id + '" data-key="' + item.key + '" data-type="bool"' + (item.value === '1' ? ' checked' : '') + '> Activado</label>';
+        } else if (item.key === 'ALLOWED_GROUPS') {
+          const current = String(item.value || '').split(',').map(s => s.trim()).filter(Boolean);
+          const opts = state.allowedGroupsOptions.map((g) => {
+            const selected = current.includes(g.id) ? ' selected' : '';
+            return '<option value="' + escapeHtml(g.id) + '"' + selected + '>' + escapeHtml(g.subject || 'Sin nombre') + ' (' + escapeHtml(g.id) + ')</option>';
+          }).join('');
+          const currentTags = current.map((gid) => {
+            const opt = state.allowedGroupsOptions.find((o) => o.id === gid);
+            const label = opt ? (opt.subject || 'Sin nombre') : gid;
+            return '<span class="tag" style="display:inline-flex;align-items:center;gap:6px;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;margin:2px 4px 2px 0;font-size:12px"><span class="muted">' + escapeHtml(label) + '</span> <span style="color:var(--warn);cursor:pointer" onclick="removeAllowedGroup(\'' + escapeHtml(gid) + '\')">×</span><input type="hidden" name="allowed_groups" value="' + escapeHtml(gid) + '"></span>';
+          }).join('');
+          input = '<div style="display:flex;flex-direction:column;gap:8px">' +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:flex-start" id="allowed-groups-tags">' + currentTags + '</div>' +
+            '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
+            '<select id="' + id + '-new" style="flex:1;min-width:220px">' +
+            '<option value="">— Seleccionar grupo detectado —</option>' + opts +
+            '</select>' +
+            '<input type="text" id="' + id + '-manual" placeholder="ID grupo (@g.us) o pegar JID" style="flex:1;min-width:200px">' +
+            '<button class="btn sm" onclick="addAllowedGroup()">Agregar</button>' +
+            '</div>' +
+            '<div class="help" style="margin-top:4px">Selecciona uno o más grupos detectados, o pega el ID del grupo (@g.us) y haz clic en Agregar. Deja vacío para permitir todos los grupos.</div>' +
+            '<input type="hidden" id="' + id + '" data-key="' + item.key + '" data-type="csv" value="' + escapeHtml(current.join(',')) + '">' +
+            '</div>';
         } else if (item.type === 'select') {
           const opts = (item.options || []).map((o) => '<option value="' + escapeHtml(o) + '"' + (String(item.value) === String(o) ? ' selected' : '') + '>' + escapeHtml(o === '' ? '(usar valor por tarea)' : o) + '</option>').join('');
           input = '<select id="' + id + '" data-key="' + item.key + '" data-type="select">' + opts + '</select>';
@@ -499,7 +523,57 @@
   async function loadConfig() {
     const data = await api('/api/config');
     state.configItems = data.items || [];
+    // Cargar opciones de grupos detectados para el multiselect de ALLOWED_GROUPS
+    try {
+      const gdata = await api('/api/groups');
+      state.allowedGroupsOptions = gdata.groups || [];
+    } catch (_) {
+      state.allowedGroupsOptions = [];
+    }
     renderConfig();
+  }
+
+  function addAllowedGroup() {
+    const sel = $('#cfg-ALLOWED_GROUPS-new');
+    const manual = $('#cfg-ALLOWED_GROUPS-manual');
+    const tags = $('#allowed-groups-tags');
+    const hidden = $('#cfg-ALLOWED_GROUPS');
+    if (!sel || !manual || !tags || !hidden) return;
+    const selected = sel.value.trim();
+    const manualVal = manual.value.trim();
+    const gid = selected || manualVal;
+    if (!gid) return;
+    const current = String(hidden.value || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (current.includes(gid)) {
+      toast('Ese grupo ya está agregado.', true);
+      return;
+    }
+    current.push(gid);
+    hidden.value = current.join(',');
+    renderAllowedTags(current, hidden);
+    sel.value = '';
+    manual.value = '';
+    toast('Grupo agregado.');
+  }
+
+  window.removeAllowedGroup = function (gid) {
+    const hidden = $('#cfg-ALLOWED_GROUPS');
+    if (!hidden) return;
+    let current = String(hidden.value || '').split(',').map(s => s.trim()).filter(Boolean);
+    current = current.filter((g) => g !== gid);
+    hidden.value = current.join(',');
+    renderAllowedTags(current, hidden);
+    toast('Grupo removido.');
+  };
+
+  function renderAllowedTags(current, hidden) {
+    const tags = $('#allowed-groups-tags');
+    if (!tags) return;
+    tags.innerHTML = current.map((gid) => {
+      const opt = state.allowedGroupsOptions.find((o) => o.id === gid);
+      const label = opt ? (opt.subject || 'Sin nombre') : gid;
+      return '<span class="tag" style="display:inline-flex;align-items:center;gap:6px;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;margin:2px 4px 2px 0;font-size:12px"><span class="muted">' + escapeHtml(label) + '</span> <span style="color:var(--warn);cursor:pointer" onclick="removeAllowedGroup(\'' + escapeHtml(gid) + '\')">×</span><input type="hidden" name="allowed_groups" value="' + escapeHtml(gid) + '"></span>';
+    }).join('');
   }
 
   async function saveConfig() {
