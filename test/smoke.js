@@ -717,6 +717,54 @@ async function main() {
     assert.ok(reply.includes('Voltios de Comunidad'), 'No atendió el cambio de tema: ' + reply);
   });
 
+  await test('onboarding: el cierre de conversación y la aceptación los infiere el modelo (sin palabras fijas)', async () => {
+    const AI_END_USER = '56988888889@s.whatsapp.net';
+    const AI_OFFER_USER = '56988888890@s.whatsapp.net';
+    await bot.startOnboardingDM({ userId: AI_END_USER, senderName: '', groupName: 'Instaladores SEC Prueba' });
+    await bot.handleIncoming(dmMsg(AI_END_USER, 'Camila'));
+    assert.strictEqual((await db.getPending(AI_END_USER)).step, 1);
+
+    await db.upsertProfile(AI_OFFER_USER, { name: 'Rocío', onboarding_step: 4, onboarding_complete: 1 });
+    await db.setPending(AI_OFFER_USER, { flow: 'onboarding', step: 4 });
+
+    process.env.GEMINI_API_KEY = 'clave-simulada-de-prueba';
+    let sawConversationalPrompt = false;
+    let nextAction = { action: 'end', confidence: 0.93 };
+    gemini.setClientForTests({
+      models: {
+        async generateContent(req) {
+          const sys = String(req.config?.systemInstruction || '');
+          if (sys.includes('intérprete conversacional')) sawConversationalPrompt = true;
+          return { text: JSON.stringify(nextAction) };
+        }
+      }
+    });
+    try {
+      // Frase que no está en ninguna lista de palabras: el modelo decide que cierra
+      const before = botSock.sent.length;
+      await bot.handleIncoming(dmMsg(AI_END_USER, 'lo dejamos hasta acá, cualquier cosa te escribo'));
+      assert.ok(sawConversationalPrompt, 'No consultó al modelo para interpretar la respuesta');
+      assert.strictEqual(await db.getPending(AI_END_USER), null, 'El modelo infirió cierre y debía cerrar la entrevista');
+      const closing = botSock.sent
+        .slice(before)
+        .filter((s) => s.jid === AI_END_USER)
+        .map((s) => s.content.text || '')
+        .join('\n');
+      assert.ok(closing.length > 0 && !closing.includes('¿'), 'Al cerrar no debe seguir preguntando: ' + closing);
+
+      // En la oferta de proveedor el modelo infiere aceptación sin palabras fijas
+      nextAction = { action: 'accept', confidence: 0.9 };
+      await bot.handleIncoming(dmMsg(AI_OFFER_USER, 'me tinca, me sumo al directorio'));
+      const offerPending = await db.getPending(AI_OFFER_USER);
+      assert.strictEqual(offerPending.flow, 'provider_registration', 'Debió iniciar el registro según la inferencia del modelo');
+      await bot.handleIncoming(dmMsg(AI_OFFER_USER, 'cancelar'));
+      assert.strictEqual(await db.getPending(AI_OFFER_USER), null);
+    } finally {
+      delete process.env.GEMINI_API_KEY;
+      gemini.resetClientForTests();
+    }
+  });
+
   await test('feedback 👍/👎 sobre respuestas del bot + automejora y voltios por reacciones', async () => {
     const botMsg = await bot.recordAndSend({
       chatId: GROUP_JID,

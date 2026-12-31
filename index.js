@@ -253,18 +253,6 @@ function isCancel(text) {
   return /^(cancelar|salir|detener|parar|abortar|cancel)$/.test(normAnswer(text));
 }
 
-const CONVERSATION_END_PATTERNS = [
-  /^(gracias|muchas gracias|gracias por todo|gracias a ti|se agradece|thanks|ok gracias|vale gracias|perfecto gracias|genial gracias|listo gracias|excelente gracias)( por (la|tu) (ayuda|info|informacion|onda))?$/,
-  /^(gracias[, ]*)?(eso es todo|eso seria todo|es todo|nada mas|nada mas por ahora|listo|listo eso|ya esta|ya es todo|suficiente|basta|basta por ahora|por ahora nada|por ahora no|no por ahora|dejalo asi|dejalo|no gracias|no quiero|no quiero seguir|no quiero responder|no quiero mas|prefiero no|no me interesa|chao|chau|adios|hasta luego|hasta pronto|nos vemos|me voy|tengo que irme|hablamos despues|despues hablamos|manana seguimos|manana hablamos|lo vemos despues|luego|hasta manana)([, ]*gracias)?$/
-];
-
-/** ¿El usuario cierra o da por terminada la conversación? ("gracias, eso es todo", "chao", "no gracias"...). */
-function isConversationEnd(text) {
-  const norm = normAnswer(text);
-  if (!norm) return false;
-  return CONVERSATION_END_PATTERNS.some((re) => re.test(norm));
-}
-
 function helpText(botName = 'INSE AI') {
   return [
     `🤖 *${botName}* — Asistente para instaladores eléctricos SEC (Chile)`,
@@ -2272,9 +2260,11 @@ class InseBot {
     const reply = (response) =>
       this.logFlowReply({ chatId, senderId, senderName, message: text, response, topic: 'onboarding' });
 
-    // El usuario cierra o da por terminada la conversación: se respeta y no se
-    // le siguen haciendo preguntas (lo avanzado queda guardado en su perfil).
-    if (step <= 3 && isConversationEnd(text)) {
+    // El modelo infiere si el usuario cierra o da por terminada la conversación:
+    // se respeta sin seguir preguntando (lo avanzado queda guardado en su perfil).
+    const replyStage = step >= 4 ? 'provider_offer' : `interview_${step}`;
+    const conv = await gemini.inferConversationReply({ text, stage: replyStage });
+    if (step <= 3 && conv.action === 'end') {
       await this.endOnboardingEarly({
         chatId,
         senderId,
@@ -2344,7 +2334,7 @@ class InseBot {
     }
 
     // step === 4 → espera la respuesta sobre registrarse como proveedor
-    if (isYes(text)) {
+    if (conv.action === 'accept') {
       await this.startProviderFlow({
         chatId,
         userId: senderId,
@@ -2353,7 +2343,7 @@ class InseBot {
       });
       return true;
     }
-    if (isNo(text) || isConversationEnd(text)) {
+    if (conv.action === 'decline' || conv.action === 'end') {
       await this.endOnboardingEarly({
         chatId,
         senderId,
@@ -2366,14 +2356,13 @@ class InseBot {
       return true;
     }
     // ¿Pregunta sobre el registro/directorio? Responder breve y seguir esperando.
-    const norm = security.normalizeText(text);
-    if (/proveedor|directorio|registr|como funciona|que es|que significa|para que/.test(norm)) {
+    if (conv.action === 'question') {
       await reply(
         'El directorio reúne a instaladores verificados del grupo: cuando alguien busca un proveedor, le recomiendo el que mejor calza y le comparto tu contacto solo por privado.\n\n¿Te gustaría registrarte? Dime «sí» o «no».'
       );
       return true;
     }
-    // Cambió de tema o cerró: se suelta el flujo y se atiende su mensaje normal.
+    // Cambió de tema: se suelta el flujo y se atiende su mensaje normal.
     await this.db.setPending(senderId, null);
     return false;
   }

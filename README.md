@@ -19,9 +19,10 @@ grupos, hace matchmaking comercial y mantiene un directorio de proveedores verif
   especialidad), con mensajes cortos y una pregunta a la vez. Cuenta un poco de qué trata el
   grupo, al terminar pregunta de forma natural si quiere registrarse como proveedor y espera
   su respuesta (sí inicia el registro guiado, no sigue como miembro); si el usuario cierra o
-  da por terminada la conversación («gracias, eso es todo», «chao», «no gracias»...) se
-  despide sin más preguntas, y si cambia de tema se suelta la entrevista y se atiende lo que
-  pide.
+  da por terminada la conversación se despide sin más preguntas, y si cambia de tema se
+  suelta la entrevista y se atiende lo que pide. El cierre, la aceptación/rechazo y las
+  preguntas sobre el registro los infiere el modelo por contexto (`inferConversationReply`),
+  sin listas fijas de palabras; solo si la IA no está disponible se usa un respaldo local.
 - **UX humana**: marca leído, presencia `composing`, retrasos dinámicos y respuestas
   divididas en burbujas.
 - **Interacción por intención (sin comandos)**: en grupos no hace falta etiquetar al bot ni

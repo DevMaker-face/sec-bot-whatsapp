@@ -641,6 +641,106 @@ async function classifyIntent({ text = '', chatType = 'group', addressed = false
 }
 
 // ---------------------------------------------------------------------------
+// Comprensión conversacional en DM (cierre de conversación y respuestas guiadas)
+// ---------------------------------------------------------------------------
+
+const CONVERSATION_ACTIONS = ['end', 'accept', 'decline', 'question', 'answer', 'other'];
+
+// Respaldo local (solo si la IA no está disponible): interpretación básica de la
+// respuesta. Con IA configurada siempre decide el modelo por contexto.
+const FALLBACK_END_PATTERNS = [
+  /^(gracias|muchas gracias|gracias por todo|gracias a ti|se agradece|thanks|ok gracias|vale gracias|perfecto gracias|genial gracias|listo gracias|excelente gracias)( por (la|tu) (ayuda|info|informacion|onda))?$/,
+  /^(gracias )?(eso es todo|eso seria todo|es todo|nada mas|nada mas por ahora|listo|listo eso|ya esta|ya es todo|suficiente|basta|basta por ahora|por ahora nada|por ahora no|no por ahora|dejalo asi|dejalo|no gracias|no quiero|no quiero seguir|no quiero responder|no quiero mas|prefiero no|no me interesa|chao|chau|adios|hasta luego|hasta pronto|nos vemos|me voy|tengo que irme|hablamos despues|despues hablamos|manana seguimos|manana hablamos|lo vemos despues|luego|hasta manana)( gracias)?$/
+];
+
+function heuristicConversationReply({ text = '', stage = 'interview' } = {}) {
+  const clean = String(text || '').trim();
+  const norm = security
+    .normalizeText(clean)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const make = (action, confidence) => ({ action, confidence, source: 'heuristic' });
+  if (!norm) return make('other', 0.5);
+  const ends = FALLBACK_END_PATTERNS.some((re) => re.test(norm));
+  if (stage === 'provider_offer') {
+    if (ends) return make('end', 0.8);
+    if (/^(si|sip|sii|dale|ok|okay|claro|quiero|yes|de acuerdo|por supuesto|obvio|confirmo|confirmar|correcto|exacto|me interesa|me gustaria|registrarme)\b/.test(norm)) {
+      return make('accept', 0.8);
+    }
+    if (/^(no|nop|nel|paso|negativo)\b/.test(norm) || /\b(no quiero|no me interesa|prefiero no|por ahora no|no por ahora)\b/.test(norm)) {
+      return make('decline', 0.8);
+    }
+    if (/proveedor|directorio|registr|como funciona|que es|que significa|para que/.test(norm) && /[?¿]/.test(clean)) {
+      return make('question', 0.7);
+    }
+    return make('other', 0.55);
+  }
+  if (ends) return make('end', 0.8);
+  return make('answer', 0.6);
+}
+
+/**
+ * Interpreta la respuesta del usuario en un diálogo guiado por DM.
+ * El modelo infiere por contexto si cierra la conversación, acepta/rechaza el
+ * registro de proveedor, pregunta o entrega el dato pedido.
+ * @returns {Promise<{action: string, confidence: number, source: string}>}
+ */
+async function inferConversationReply({ text = '', stage = 'interview', lastBotMessage = '' } = {}) {
+  const heuristic = heuristicConversationReply({ text, stage });
+  if (!isConfigured()) return heuristic;
+
+  const stageHint =
+    stage === 'provider_offer'
+      ? 'El bot acaba de preguntar al usuario si ofrece servicios y quiere registrarse como proveedor verificado.'
+      : `El bot está haciendo una entrevista breve a un miembro nuevo del grupo (etapa: ${stage}).`;
+
+  const sys = [
+    security.IDENTITY_PROMPT,
+    'Eres el intérprete conversacional de INSE AI en un chat privado con un instalador eléctrico chileno.',
+    'Analiza la RESPUESTA del usuario según el sentido de la conversación, no por palabras sueltas.',
+    'Responde SOLO JSON: {"action":"end|accept|decline|question|answer|other","confidence":0.0}',
+    'Acciones:',
+    '- end: el usuario cierra o da por terminada la conversación (se despide, agradece y da el tema por cerrado, dice que lo dejan hasta aquí, que lo retoman después o que no quiere seguir ahora), aunque no diga palabras de despedida.',
+    '- accept: en la oferta de registro de proveedor, el usuario acepta o muestra interés en registrarse.',
+    '- decline: en la oferta de registro de proveedor, el usuario rechaza o no le interesa registrarse.',
+    '- question: pregunta sobre el registro, el directorio de proveedores o el proceso.',
+    '- answer: entrega la información que se le pidió (nombre, certificación, región, especialidad...).',
+    '- other: habla de otro tema o no responde a lo que se le preguntó.',
+    'Si el usuario agradece pero además pide o pregunta algo, NO es end. confidence entre 0 y 1.'
+  ].join('\n');
+
+  const contents = [
+    stageHint,
+    lastBotMessage ? `Último mensaje del bot: ${String(lastBotMessage).slice(0, 300)}` : '',
+    '',
+    'RESPUESTA DEL USUARIO:',
+    String(text).slice(0, 800)
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  try {
+    const { text: raw } = await generate({
+      system: sys,
+      contents,
+      temperature: 0,
+      maxOutputTokens: 120,
+      json: true,
+      thinkingLevel: 'MINIMAL'
+    });
+    const parsed = extractJson(raw);
+    if (!parsed || typeof parsed !== 'object' || !CONVERSATION_ACTIONS.includes(parsed.action)) return heuristic;
+    let conf = Number(parsed.confidence);
+    if (!Number.isFinite(conf)) conf = 0.7;
+    conf = Math.max(0, Math.min(1, conf));
+    return { action: parsed.action, confidence: conf, source: 'ai' };
+  } catch (_) {
+    return heuristic;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Matchmaking comercial
 // ---------------------------------------------------------------------------
 
@@ -860,6 +960,8 @@ module.exports = {
   looksLikeQuestion,
   heuristicIntent,
   classifyIntent,
+  heuristicConversationReply,
+  inferConversationReply,
   matchmake,
   inferProviderFields,
   heuristicProviderFields,
