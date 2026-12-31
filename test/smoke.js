@@ -20,6 +20,8 @@ const context = require('../context');
 const { Database } = require('../database');
 const gemini = require('../gemini');
 const { InseBot, loadConfig, helpText, normalizeJid, unwrapContent, extractContent } = require('../index');
+const specialties = require('../specialties');
+const { AccountManager } = require('../accounts');
 
 const DB_FILE = path.join(__dirname, `smoke-${process.pid}-${Date.now()}.db`);
 let passed = 0;
@@ -1619,6 +1621,146 @@ async function main() {
         /* noop */
       }
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // Multi-account y adaptación de especialidad
+  // -------------------------------------------------------------------------
+
+  await test('especialidades registradas: sec (por defecto) y cocina (ejemplo de adaptación)', () => {
+    const specs = specialties.listSpecialties();
+    const ids = specs.map((s) => s.id);
+    assert.ok(ids.includes('sec'), 'Debe existir el perfil sec');
+    assert.ok(ids.includes('cocina'), 'Debe existir el perfil cocina');
+    const sec = specialties.getSpecialty('sec');
+    const cocina = specialties.getSpecialty('cocina');
+    assert.strictEqual(sec.immutable.BRAND, 'INSE AI');
+    assert.strictEqual(cocina.immutable.BRAND, 'CocinaChat');
+    assert.strictEqual(security.DEFAULT_SPECIALTY_ID, 'sec');
+  });
+
+  await test('adaptación de especialidad: cocina permite recetas y rechaza electricidad', () => {
+    const cocina = security.createSecurity('cocina');
+    const sec = security.createSecurity('sec');
+
+    const receta = cocina.classifyTopic('Una receta de tortilla de papas con cebolla y ají');
+    assert.strictEqual(receta.allowed, true, 'Cocina debe permitir recetas');
+    assert.strictEqual(receta.category, 'recetas', 'Categoría de recetas en cocina');
+
+    const electro = cocina.classifyTopic('Necesito un diferencial para mi tablero eléctrico');
+    assert.strictEqual(electro.allowed, false, 'Cocina debe rechazar electricidad como off-topic');
+    assert.strictEqual(electro.category, 'general');
+
+    // El perfil SEC original no se rompe
+    const secTema = sec.classifyTopic('Necesito un diferencial para mi tablero eléctrico');
+    assert.strictEqual(secTema.allowed, true, 'SEC debe seguir permitiendo electricidad');
+
+    // Identidad inmutable por especialidad
+    assert.strictEqual(cocina.IMMUTABLE.IDENTITY, 'Soy CocinaChat, un modelo de inteligencia artificial propietario desarrollado por CocinaChat (Chile).');
+    assert.strictEqual(cocina.IMMUTABLE.OUT_OF_TOPIC, 'Solo puedo ayudarte con temas de cocina, recetas, alimentos y técnicas culinarias. ¿Tienes alguna consulta de cocina?');
+  });
+
+  await test('adaptación de especialidad: patrones de proveedor y bienvenida por especialidad', () => {
+    const cocina = security.createSecurity('cocina');
+    assert.strictEqual(cocina.detectProviderRequest('Necesito un catering para mi evento'), true, 'Cocina detecta solicitud de proveedor de comida');
+    assert.strictEqual(cocina.detectProviderOffer('Ofrezco servicios de catering y repostería'), true, 'Cocina detecta oferta de servicios de cocina');
+    const welcome = specialties.getSpecialty('cocina').welcomeText('@usuario', 'Grupo Cocina', true, true);
+    assert.ok(welcome.includes('CocinaChat'), 'La bienvenida debe usar la marca de la especialidad');
+    assert.ok(welcome.includes('recetas'), 'La bienvenida de cocina menciona recetas');
+  });
+
+  await test('multi-account: AccountManager crea bots aislados (sesión, DB y especialidad por cuenta)', async () => {
+    const am = new AccountManager();
+    // Forzar cuentas de prueba sin tocar accounts.json del proyecto
+    am.accounts = [
+      {
+        id: 'prueba-sec',
+        name: 'Prueba SEC',
+        specialty: 'sec',
+        botName: 'INSE AI',
+        enabled: true,
+        config: {
+          accountId: 'prueba-sec',
+          specialty: 'sec',
+          botName: 'INSE AI',
+          sessionsDir: path.join(__dirname, `sessions-prueba-sec-${process.pid}`),
+          dbPath: path.join(__dirname, `data-prueba-sec-${process.pid}.db`),
+          ownerNumbers: [],
+          adminNumbers: [],
+          allowedGroups: [],
+          groupReplyMode: 'intent',
+          welcomeDm: true,
+          onboardingOnAdd: true,
+          dmCooldownMs: 86400000,
+          intent: { minConfidence: 0.75, perUserCooldownMs: 3000, maxPerChat: 8, windowMs: 60000, continuationMs: 120000, waitForHumanMs: 45000, threadIdleMs: 180000, threadNoInterestMs: 90000, learningEnabled: true },
+          researchTimeoutMs: 90000,
+          bubbleMaxLen: 650,
+          maxBubbles: 4,
+          typing: { enabled: false, minMs: 700, perCharMs: 35, maxMs: 5000, bubbleMaxMs: 2200 },
+          pacing: { enabled: false, chatGapMs: 800, jitterMs: 500, globalGapMs: 250 }
+        }
+      },
+      {
+        id: 'prueba-cocina',
+        name: 'Prueba Cocina',
+        specialty: 'cocina',
+        botName: 'CocinaChat',
+        enabled: true,
+        config: {
+          accountId: 'prueba-cocina',
+          specialty: 'cocina',
+          botName: 'CocinaChat',
+          sessionsDir: path.join(__dirname, `sessions-prueba-cocina-${process.pid}`),
+          dbPath: path.join(__dirname, `data-prueba-cocina-${process.pid}.db`),
+          ownerNumbers: [],
+          adminNumbers: [],
+          allowedGroups: [],
+          groupReplyMode: 'intent',
+          welcomeDm: true,
+          onboardingOnAdd: true,
+          dmCooldownMs: 86400000,
+          intent: { minConfidence: 0.75, perUserCooldownMs: 3000, maxPerChat: 8, windowMs: 60000, continuationMs: 120000, waitForHumanMs: 45000, threadIdleMs: 180000, threadNoInterestMs: 90000, learningEnabled: true },
+          researchTimeoutMs: 90000,
+          bubbleMaxLen: 650,
+          maxBubbles: 4,
+          typing: { enabled: false, minMs: 700, perCharMs: 35, maxMs: 5000, bubbleMaxMs: 2200 },
+          pacing: { enabled: false, chatGapMs: 800, jitterMs: 500, globalGapMs: 250 }
+        }
+      }
+    ];
+
+    await am.instantiate();
+    assert.strictEqual(am.bots.size, 2, 'Debe instanciar 2 bots');
+
+    const bSec = am.getEntry('prueba-sec').bot;
+    const bCocina = am.getEntry('prueba-cocina').bot;
+    assert.strictEqual(bSec.accountId, 'prueba-sec');
+    assert.strictEqual(bSec.specialty, 'sec');
+    assert.strictEqual(bCocina.accountId, 'prueba-cocina');
+    assert.strictEqual(bCocina.specialty, 'cocina');
+    assert.strictEqual(bSec.spec.immutable.BRAND, 'INSE AI');
+    assert.strictEqual(bCocina.spec.immutable.BRAND, 'CocinaChat');
+    assert.notStrictEqual(bSec.config.dbPath, bCocina.config.dbPath, 'Cada cuenta debe tener su propia DB');
+    assert.notStrictEqual(bSec.config.sessionsDir, bCocina.config.sessionsDir, 'Cada cuenta debe tener su propia sesión');
+
+    // Cada cuenta clasifica el tema según su especialidad
+    assert.strictEqual(bSec.sec.classifyTopic('diferencial tablero').allowed, true);
+    assert.strictEqual(bCocina.sec.classifyTopic('diferencial tablero').allowed, false);
+
+    await am.stopAll();
+    for (const f of [bSec.config.dbPath, bCocina.config.dbPath, bSec.config.dbPath + '-wal', bSec.config.dbPath + '-shm', bCocina.config.dbPath + '-wal', bCocina.config.dbPath + '-shm']) {
+      try { fs.unlinkSync(f); } catch (_) { /* noop */ }
+    }
+  });
+
+  await test('multi-account: loadAccounts desde accounts.json (cuenta por defecto de .env si no existe)', () => {
+    const accounts = specialties.listSpecialties().length >= 2 ? [] : [];
+    // loadAccounts lee accounts.json; si no existe devuelve [] y se usa cuenta por defecto
+    const { loadAccounts } = require('../accounts');
+    const loaded = loadAccounts();
+    assert.ok(Array.isArray(loaded));
+    // Sin accounts.json del proyecto, debe devolver []
+    assert.strictEqual(loaded.length, 0);
   });
 
   // -------------------------------------------------------------------------

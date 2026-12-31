@@ -1,0 +1,28 @@
+[
+  {
+    "id": "sec",
+    "name": "INSE AI — Instalaciones Eléctricas SEC",
+    "specialty": "sec",
+    "botName": "INSE AI",
+    "enabled": true,
+    "ownerNumbers": "56912345678",
+    "adminNumbers": "56912345678,56987654321",
+    "allowedGroups": "",
+    "groupReplyMode": "intent",
+    "welcomeDm": true,
+    "onboardingOnAdd": true
+  },
+  {
+    "id": "cocina",
+    "name": "CocinaChat — Recetas y comida",
+    "specialty": "cocina",
+    "botName": "CocinaChat",
+    "enabled": true,
+    "ownerNumbers": "56911111111",
+    "adminNumbers": "56911111111",
+    "allowedGroups": "",
+    "groupReplyMode": "intent",
+    "welcomeDm": true,
+    "onboardingOnAdd": true
+  }
+]

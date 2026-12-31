@@ -348,7 +348,9 @@ async function renderQr(text) {
 // ---------------------------------------------------------------------------
 
 function createPanelServer({
-  bot,
+  bot = null,
+  getBot = null,
+  accountManager = null,
   logger = pino({ level: 'silent' }),
   envPath = path.join(__dirname, '.env'),
   reloadConfig = null,
@@ -356,7 +358,13 @@ function createPanelServer({
   port = Number(process.env.PANEL_PORT || 3010),
   token = process.env.PANEL_TOKEN || ''
 } = {}) {
-  if (!bot) throw new Error('El panel requiere una instancia del bot');
+  const resolveBot = () => {
+    if (typeof getBot === 'function') return getBot();
+    if (accountManager && typeof accountManager.getActive === 'function') return accountManager.getActive();
+    return bot;
+  };
+
+  if (!resolveBot()) throw new Error('El panel requiere una instancia del bot (o un accountManager/getBot)');
   const authToken = token || crypto.randomBytes(18).toString('hex');
   const generatedToken = !token;
   let boundUrl = '';
@@ -372,24 +380,25 @@ function createPanelServer({
   };
 
   async function buildStatus() {
+    const b = resolveBot();
     const snapshot =
-      typeof bot.getStatusSnapshot === 'function'
-        ? bot.getStatusSnapshot()
+      typeof b.getStatusSnapshot === 'function'
+        ? b.getStatusSnapshot()
         : {
-            state: bot.paused ? 'paused' : 'unknown',
-            connected: Boolean(bot.sock?.user),
-            paused: Boolean(bot.paused),
-            stopped: Boolean(bot.stopped),
+            state: b.paused ? 'paused' : 'unknown',
+            connected: Boolean(b.sock?.user),
+            paused: Boolean(b.paused),
+            stopped: Boolean(b.stopped),
             uptimeSec: 0,
             botJids: [],
-            botName: bot.config?.botName || 'INSE AI',
-            qrText: bot.lastQr?.text || null
+            botName: b.config?.botName || 'INSE AI',
+            qrText: b.lastQr?.text || null
           };
     let stats = null;
     let pendingProviders = 0;
     try {
-      stats = await bot.db.getStats();
-      pendingProviders = (await bot.db.listPendingProviders()).length;
+      stats = await b.db.getStats();
+      pendingProviders = (await b.db.listPendingProviders()).length;
     } catch (_) {
       stats = stats || null;
     }
@@ -407,7 +416,7 @@ function createPanelServer({
       stats,
       pendingProviders,
       config: {
-        groupReplyMode: bot.config?.groupReplyMode || 'intent',
+        groupReplyMode: b.config?.groupReplyMode || 'intent',
         geminiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
         model: process.env.GEMINI_MODEL || 'gemini-3.6-flash',
         node: process.version
@@ -444,12 +453,13 @@ function createPanelServer({
       }
       if (key === 'LOG_LEVEL' && typeof logger.level === 'string') logger.level = value;
     }
+    const b = resolveBot();
     if (typeof reloadConfig === 'function') {
       const fresh = reloadConfig();
-      if (bot.config) Object.assign(bot.config, fresh);
-      if (bot.contextTracker && fresh.intent) {
-        bot.contextTracker.idleMs = fresh.intent.threadIdleMs;
-        bot.contextTracker.noInterestMs = fresh.intent.threadNoInterestMs;
+      if (b && b.config) Object.assign(b.config, fresh);
+      if (b && b.contextTracker && fresh.intent) {
+        b.contextTracker.idleMs = fresh.intent.threadIdleMs;
+        b.contextTracker.noInterestMs = fresh.intent.threadNoInterestMs;
       }
     }
     logger.info({ keys: applied }, 'Configuración actualizada desde el panel');
@@ -511,20 +521,20 @@ function createPanelServer({
         const body = await readJsonBody(req);
         const action = String(body.action || '');
         if (action === 'pause') {
-          if (typeof bot.pause === 'function') bot.pause();
+          if (typeof bot.pause === 'function') resolveBot().pause();
           else bot.paused = true;
           sendJson(res, 200, { ok: true, action, status: await buildStatus() });
           return;
         }
         if (action === 'resume') {
-          if (typeof bot.resume === 'function') bot.resume();
+          if (typeof bot.resume === 'function') resolveBot().resume();
           else bot.paused = false;
           sendJson(res, 200, { ok: true, action, status: await buildStatus() });
           return;
         }
         if (action === 'reconnect') {
           if (typeof bot.reconnect !== 'function') throw Object.assign(new Error('Reconexión no soportada'), { status: 501 });
-          await bot.reconnect();
+          await resolveBot().reconnect();
           sendJson(res, 200, { ok: true, action, status: await buildStatus() });
           return;
         }
@@ -533,7 +543,7 @@ function createPanelServer({
       }
 
       if (method === 'GET' && pathname === '/api/providers') {
-        const list = await bot.db.listProviders({ limit: 200 });
+        const list = await resolveBot().db.listProviders({ limit: 200 });
         sendJson(res, 200, { ok: true, providers: list });
         return;
       }
@@ -542,15 +552,15 @@ function createPanelServer({
       if (method === 'POST' && providerAction) {
         const id = Number(providerAction[1]);
         const approve = providerAction[2] === 'approve';
-        const p = await bot.db.setProviderPro(id, approve ? 1 : 0, approve ? 'active' : 'rejected');
+        const p = await resolveBot().db.setProviderPro(id, approve ? 1 : 0, approve ? 'active' : 'rejected');
         if (!p) {
           sendJson(res, 404, { ok: false, error: `No existe el proveedor #${id}` });
           return;
         }
         const jid = normalizeSimpleJid(p.user_id || '');
-        if (isValidSimpleJid(jid) && typeof bot.sendDM === 'function') {
+        if (isValidSimpleJid(jid) && typeof resolveBot().sendDM === 'function') {
           try {
-            await bot.sendDM(
+            await resolveBot().sendDM(
               jid,
               approve
                 ? `🎉 ¡Buenas noticias! Tu ficha de proveedor *${p.company || p.name}* fue verificada y ahora tiene el distintivo ⭐ *Proveedor Pro* en el directorio de INSE AI.`
@@ -565,21 +575,21 @@ function createPanelServer({
       }
 
       if (method === 'GET' && pathname === '/api/signals') {
-        const rows = await bot.db.listIntentSignals({ scope: 'global', limit: 300 });
+        const rows = await resolveBot().db.listIntentSignals({ scope: 'global', limit: 300 });
         sendJson(res, 200, { ok: true, signals: rows });
         return;
       }
 
       if (method === 'DELETE' && pathname === '/api/signals') {
-        await bot.db.clearIntentSignals({ scope: 'global' });
-        bot._learnedCache = null;
+        await resolveBot().db.clearIntentSignals({ scope: 'global' });
+        resolveBot()._learnedCache = null;
         sendJson(res, 200, { ok: true, cleared: true });
         return;
       }
 
       if (method === 'GET' && pathname === '/api/interactions') {
         const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 60));
-        const rows = await bot.db.getRecentInteractions(limit);
+        const rows = await resolveBot().db.getRecentInteractions(limit);
         sendJson(res, 200, { ok: true, interactions: rows });
         return;
       }
@@ -587,6 +597,30 @@ function createPanelServer({
       if (method === 'GET' && pathname === '/api/logs') {
         const limit = Math.max(1, Math.min(400, Number(url.searchParams.get('limit')) || 200));
         sendJson(res, 200, { ok: true, logs: getLogs(limit) });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/accounts') {
+        sendJson(res, 200, {
+          ok: true,
+          accounts: accountManager ? accountManager.list() : [],
+          active: accountManager ? accountManager.activeId : null
+        });
+        return;
+      }
+
+      const sel = pathname.match(/^\/api\/accounts\/([^\/]+)\/select$/);
+      if (method === 'POST' && sel) {
+        if (!accountManager) {
+          sendJson(res, 400, { ok: false, error: 'Gestión de cuentas no disponible' });
+          return;
+        }
+        const ok = accountManager.setActive(sel[1]);
+        if (!ok) {
+          sendJson(res, 404, { ok: false, error: `Cuenta no encontrada: ${sel[1]}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, active: sel[1] });
         return;
       }
 

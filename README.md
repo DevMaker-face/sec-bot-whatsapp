@@ -159,10 +159,48 @@ heurístico local.
 | `database.js` | Capa SQLite (backend `sqlite3` o `node:sqlite`): interacciones, conocimiento, proveedores, reputación, perfiles. |
 | `gemini.js` | Motor de inteligencia: RAG técnico, enrutador de intención, clasificación, matchmaking, investigación web, automejora. |
 | `security.js` | Prompt inmutable, anti-injection, control temático, intención en lenguaje natural, moderación de enlaces, redacción de secretos. |
+| `specialties.js` | Perfiles de especialidad/dominio de negocio (sec por defecto, cocina de ejemplo) usados por multi-account. |
 | `context.js` | Seguimiento de hilos/contextos por chat: similitud de tema y cierre por inactividad/desinterés. |
-| `panel.js` | Servidor y API del panel local de configuración y control (estado, QR, `.env`, proveedores, aprendizaje, logs). |
+| `accounts.js` | Gestor de cuentas multi-account: carga `accounts.json`, crea un bot por cuenta con su propia sesión Baileys, DB SQLite y especialidad. |
+| `panel.js` | Servidor y API del panel local de configuración y control (estado, QR, `.env`, proveedores, aprendizaje, logs, selección de cuenta activa). |
 | `panel-ui.html` | Interfaz web del panel (vanilla JS, sin build). |
-| `test/smoke.js` | Pruebas de humo sin red ni WhatsApp (seguridad, base de datos, IA simulada, orquestador, panel). |
+| `test/smoke.js` | Pruebas de humo sin red ni WhatsApp (seguridad, base de datos, IA simulada, orquestador, panel, multi-account y especialidades). |
+
+## Multi-account y especialidades (v1.5.0)
+
+INSE AI puede ejecutar varias cuentas de WhatsApp en el mismo proceso. Cada cuenta es
+independiente y tiene:
+
+- Su propia sesión de autenticación de Baileys (`sessions/<id>/`).
+- Su propia base de datos SQLite (`data/<id>.db`).
+- Su propia especialidad (perfil de dominio): identidad inmutable, tema permitido y
+  prohibido, categorías, regiones, dominios de enlaces permitidos, patrones de proveedor,
+  textos de bienvenida/help/onboarding.
+
+Las cuentas se definen en `accounts.json` (ver `accounts.json.example`). Cada una indica su
+`id`, `specialty` (ver `specialties.js`), `botName`, números de administrador, grupos
+permitidos y modo de respuesta. Si no existe `accounts.json`, se usa una cuenta por defecto
+construida desde `.env` (`SPECIALTY=sec`, `ACCOUNT_ID=default`), que conserva el
+comportamiento actual de un solo bot.
+
+El panel de control lista las cuentas (`/api/accounts`) y permite seleccionar cuál opera
+(`/api/accounts/:id/select`); el estado y los controles del panel se aplican a la cuenta
+activa.
+
+Perfiles incluidos:
+
+- **`sec`** (por defecto): INSE AI, instalaciones eléctricas, normativa SEC y Pliegos RIC
+  de Chile. Tema permitido: electricidad/SEC/RIC. Identidad inmutable "INSE AI (Chile)".
+- **`cocina`** (ejemplo de adaptación): CocinaChat, recetas y comida en Chile. Tema
+  permitido: cocina/recetas/alimentos; la electricidad queda como fuera de tema. Demuestra
+  que el chatbot puede cambiar de rubro respetando las mismas reglas de comportamiento
+  (moderación, proveedor solo por DM, cierre inferido por el modelo, enrutador de intención,
+  aprendizaje, panel).
+
+El perfil activo de cada cuenta se indica con `SPECIALTY` en `.env` o con `specialty` en
+`accounts.json`. Las funciones de inteligencia (`gemini.js`) y de seguridad (`security.js`)
+aceptan la especialidad para adaptar prompts y clasificación sin romper el perfil SEC por
+defecto.
 
 ## Pruebas
 

@@ -23,6 +23,7 @@ const pino = require('pino');
 const { Database, DEFAULT_DB_FILE } = require('./database');
 const gemini = require('./gemini');
 const security = require('./security');
+const specialties = require('./specialties');
 const context = require('./context');
 
 // Baileys 7.x es ESM-only: se carga con import() dinámico desde CommonJS (ver docs/migration/v7).
@@ -64,6 +65,8 @@ function loadConfig(overrides = {}) {
   const rawGroupMode = String(env.GROUP_REPLY_MODE || 'intent').toLowerCase();
   const groupReplyMode = ['intent', 'mention', 'all'].includes(rawGroupMode) ? rawGroupMode : 'intent';
   const cfg = {
+    accountId: env.ACCOUNT_ID || 'default',
+    specialty: env.SPECIALTY || 'sec',
     botName: env.BOT_NAME || 'INSE AI',
     sessionsDir: env.SESSIONS_DIR || path.join(__dirname, 'sessions'),
     dbPath: env.DATABASE_PATH || DEFAULT_DB_FILE,
@@ -283,6 +286,13 @@ class InseBot {
     this.db = db;
     this.config = config;
     this.logger = logger || pino({ level: 'info' });
+    this.accountId = config.accountId || 'default';
+    this.specialty = config.specialty || 'sec';
+    const spec = specialties.getSpecialty(this.specialty) || specialties.getSpecialty(security.DEFAULT_SPECIALTY_ID);
+    this.spec = spec || {};
+    // Funciones de seguridad adaptadas a la especialidad de esta cuenta.
+    // Para el perfil SEC (por defecto) equivalen al comportamiento actual.
+    this.sec = security.createSecurity(this.specialty) || security;
     this.sock = null;
     this.botJids = new Set();
     this.metadataCache = new Map(); // groupJid -> { data, ts }
@@ -976,7 +986,7 @@ class InseBot {
 
     // Modo clásico: responde automáticamente solo preguntas del rubro en grupo.
     if (this.config.groupReplyMode === 'all') {
-      const topic = security.classifyTopic(text);
+      const topic = this.sec.classifyTopic(text);
       if (topic.allowed && topic.onScore > 0 && /[?¿]/.test(text)) {
         await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
       }
@@ -1101,9 +1111,9 @@ class InseBot {
     const quotedParticipant = contextInfo?.participant ? normalizeJid(contextInfo.participant) : null;
     const mentioned = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid.map(normalizeJid) : [];
     const clean = String(text || '').trim();
-    const isCommand = Boolean(security.parseCommand(clean));
+    const isCommand = Boolean(this.sec.parseCommand(clean));
     const looksLikeAnswer =
-      !isCommand && clean.length >= 15 && !/[?¿]\s*$/.test(clean) && security.classifyTopic(clean).onScore > 0;
+      !isCommand && clean.length >= 15 && !/[?¿]\s*$/.test(clean) && this.sec.classifyTopic(clean).onScore > 0;
 
     for (const [pKey, entry] of this.pendingResearch) {
       if (entry.chatId !== chatId) continue;
@@ -1120,7 +1130,7 @@ class InseBot {
   }
 
   isAddressedToBot({ text, contextInfo }) {
-    const command = security.parseCommand(text || '');
+    const command = this.sec.parseCommand(text || '');
     if (command && command.known) return true;
     if (this.mentionsBot(contextInfo, text || '')) return true;
     if (this.quotesBot(contextInfo)) return true;
@@ -1155,7 +1165,7 @@ class InseBot {
 
   observeGroupContext({ chatId, senderId, senderName, text }) {
     try {
-      const category = security.classifyTopic(text).category || 'general';
+      const category = this.sec.classifyTopic(text).category || 'general';
       const obs = this.contextTracker.observe(chatId, { userId: senderId, name: senderName, text, category });
       for (const t of obs.closed) {
         this.logger.debug({ chatId, threadId: t.id, reason: t.closeReason }, 'Hilo de conversación cerrado');
@@ -1237,7 +1247,7 @@ class InseBot {
     if (boost > 0) {
       intent.confidence = Math.min(0.99, (Number(intent.confidence) || 0) + Math.min(0.2, boost));
       if (['smalltalk', 'other', 'human_conversation', 'off_topic'].includes(intent.intent) && !intent.command) {
-        const topic = security.classifyTopic(text);
+        const topic = this.sec.classifyTopic(text);
         if (topic.allowed && topic.onScore > 0) {
           intent.intent = 'technical_question';
           intent.category = topic.category || intent.category || 'general';
@@ -1271,7 +1281,7 @@ class InseBot {
   /** Recuerda un mensaje evaluado que no se respondió, por si el usuario insiste. */
   rememberIgnoredIfCandidate({ chatId, userId, text, heuristic, quotedHuman = false, threadId = null }) {
     if (quotedHuman) return;
-    const topic = security.classifyTopic(text);
+    const topic = this.sec.classifyTopic(text);
     const esc = security.detectEscalation(text);
     const worth =
       heuristic?.intent === 'technical_question' ||
@@ -1407,7 +1417,7 @@ class InseBot {
     const escalation = security.detectEscalation(clean);
     const cleanKws = new Set(context.keywordsOf(clean));
     const isQuestion = gemini.looksLikeQuestion(clean) || /[?¿]/.test(clean);
-    const topic = security.classifyTopic(clean);
+    const topic = this.sec.classifyTopic(clean);
     const quotedParticipant = contextInfo?.participant ? normalizeJid(contextInfo.participant) : '';
 
     for (const entry of [...map.values()]) {
@@ -1436,7 +1446,7 @@ class InseBot {
         return fired;
       }
       // Un humano respondió la consulta → el bot se queda callado y aprende a esperar
-      const helpful = security.detectHelpfulContribution(clean, { isReply: quotedEntry || related });
+      const helpful = this.sec.detectHelpfulContribution(clean, { isReply: quotedEntry || related });
       const answers = quotedEntry || (related && !isQuestion && (helpful.helpful || (topic.allowed && topic.onScore > 0)));
       if (answers) {
         this.cancelPendingIntent(entry, 'answered_by_human');
@@ -1504,10 +1514,10 @@ class InseBot {
     if (!gemini.isConfigured()) return false;
     const clean = String(text || '').trim();
     if (clean.length < 12) return false;
-    const topic = security.classifyTopic(clean);
+    const topic = this.sec.classifyTopic(clean);
     if (topic.offScore > 0 && topic.onScore === 0) return false;
     if (!gemini.looksLikeQuestion(clean)) return false;
-    return topic.onScore >= 1 || security.detectProviderRequest(clean) || security.detectProviderOffer(clean);
+    return topic.onScore >= 1 || this.sec.detectProviderRequest(clean) || this.sec.detectProviderOffer(clean);
   }
 
   /**
@@ -1555,7 +1565,7 @@ class InseBot {
         intent.confidence < minConfidence ||
         ['smalltalk', 'other', 'human_conversation', 'off_topic'].includes(intent.intent)
       ) {
-        const topic = security.classifyTopic(clean);
+        const topic = this.sec.classifyTopic(clean);
         intent.intent = topic.allowed && topic.onScore > 0 ? 'technical_question' : 'help';
         intent.category = topic.category || intent.category || 'general';
         intent.should_respond = true;
@@ -1672,7 +1682,7 @@ class InseBot {
           senderId,
           senderName,
           text,
-          cls: { ...intent, category: intent.category || 'general', region: intent.region || security.extractRegion(text) },
+          cls: { ...intent, category: intent.category || 'general', region: intent.region || this.sec.extractRegion(text) },
           quote: quoteArg
         });
         return;
@@ -1688,7 +1698,7 @@ class InseBot {
           senderName,
           text,
           cls: intent,
-          topicCheck: security.classifyTopic(text),
+          topicCheck: this.sec.classifyTopic(text),
           quote: quoteArg
         });
         return;
@@ -1748,7 +1758,7 @@ class InseBot {
     }
 
     const isReply = Boolean(contextInfo?.quotedMessage || contextInfo?.stanzaId);
-    const result = security.detectHelpfulContribution(text, { isReply });
+    const result = this.sec.detectHelpfulContribution(text, { isReply });
     if (!result.helpful) return;
     if (!this.canAward(senderId)) return;
     this.consumeAward(senderId);
@@ -1773,7 +1783,7 @@ class InseBot {
     const quote = isGroup ? msg : null;
 
     // 1) Comandos
-    const command = security.parseCommand(text);
+    const command = this.sec.parseCommand(text);
     if (command) {
       if (command.known) {
         await this.handleCommand({ command, msg, chatId, isGroup, senderId, senderAltId, senderName, quote });
@@ -1804,7 +1814,7 @@ class InseBot {
           userId: senderId,
           userName: senderName,
           message: text,
-          response: security.IMMUTABLE.INJECTION,
+          response: this.sec.IMMUTABLE.INJECTION,
           topic: 'security_blocked',
           quote
         });
@@ -1845,7 +1855,7 @@ class InseBot {
 
     // 4b) Acciones pedidas en lenguaje natural (sin comandos): perfil, voltios, ranking,
     // proveedores, registrar, ayuda y administración de proveedores.
-    const natural = security.detectNaturalCommand(text);
+    const natural = this.sec.detectNaturalCommand(text);
     if (natural) {
       if (natural.adminOnly && !this.isAdminUser(senderId, senderAltId)) {
         if (!isGroup) {
@@ -1911,7 +1921,7 @@ class InseBot {
     }
 
     // 6) Control de temática estricto
-    const topicCheck = security.classifyTopic(text);
+    const topicCheck = this.sec.classifyTopic(text);
     if (!topicCheck.allowed) {
       await this.recordAndSend({
         chatId,
@@ -1919,7 +1929,7 @@ class InseBot {
         userId: senderId,
         userName: senderName,
         message: text,
-        response: security.IMMUTABLE.OUT_OF_TOPIC,
+        response: this.sec.IMMUTABLE.OUT_OF_TOPIC,
         topic: 'offtopic',
         category: 'general',
         quote
@@ -1958,7 +1968,7 @@ class InseBot {
   async handleTechnicalQuestion({ msg, chatId, isGroup, senderId, senderName, text, cls, topicCheck, quote }) {
     const chatType = isGroup ? 'group' : 'dm';
     const category = cls?.category && cls.category !== 'general' ? cls.category : topicCheck?.category || 'general';
-    const region = cls?.region || security.extractRegion(text) || null;
+    const region = cls?.region || this.sec.extractRegion(text) || null;
 
     if (!gemini.isConfigured()) {
       await this.recordAndSend({
@@ -2032,7 +2042,7 @@ class InseBot {
       return;
     }
 
-    const reply = answer.text || security.IMMUTABLE.NO_SPEC;
+    const reply = answer.text || this.sec.IMMUTABLE.NO_SPEC;
     await this.recordAndSend({
       chatId,
       chatType,
@@ -2119,8 +2129,8 @@ class InseBot {
 
   async handleProviderMatchmaking({ chatId, isGroup, senderId, senderName, text, cls, quote }) {
     const chatType = isGroup ? 'group' : 'dm';
-    const region = cls?.region || security.extractRegion(text) || null;
-    let category = cls?.category && cls.category !== 'general' ? cls.category : security.detectCategory(text);
+    const region = cls?.region || this.sec.extractRegion(text) || null;
+    let category = cls?.category && cls.category !== 'general' ? cls.category : this.sec.detectCategory(text);
     if (!category || category === 'general') category = null;
 
     let providers = [];
@@ -2322,13 +2332,15 @@ class InseBot {
     await this.db.upsertProfile(userId, { onboarding_step: 0, onboarding_complete: 0 });
     await this.db.setPending(userId, { flow: 'onboarding', step: 0 });
     const safeGroup = groupName ? String(groupName).replace(/[*_~`]/g, '').slice(0, 60) : '';
-    const intro = [
-      `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy *INSE AI*, el asistente${safeGroup ? ` del grupo *${safeGroup}*` : ''}.`,
-      safeGroup
-        ? 'En el grupo compartimos dudas de instalaciones eléctricas y normativa SEC entre colegas.'
-        : 'Te ayudo con dudas de instalaciones eléctricas, normativa SEC y trámites entre colegas.',
-      'Para conocernos, ¿cómo te llamas?'
-    ].join('\n\n');
+    const intro = (this.spec && this.spec.onboardingIntro)
+      ? this.spec.onboardingIntro(senderName, groupName)
+      : [
+          `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy *INSE AI*, el asistente${safeGroup ? ` del grupo *${safeGroup}*` : ''}.`,
+          safeGroup
+            ? 'En el grupo compartimos dudas de instalaciones eléctricas y normativa SEC entre colegas.'
+            : 'Te ayudo con dudas de instalaciones eléctricas, normativa SEC y trámites entre colegas.',
+          'Para conocernos, ¿cómo te llamas?'
+        ].join('\n\n');
     await this.sendDM(userId, intro);
   }
 
@@ -2383,9 +2395,9 @@ class InseBot {
     }
 
     if (step === 2) {
-      const region = security.extractRegion(text);
+      const region = this.sec.extractRegion(text);
       if (!region) {
-        await reply('No reconocí la región. Escríbela de nuevo, por favor.\nRegiones: ' + security.REGION_NAMES.join(', ') + '.');
+        await reply('No reconocí la región. Escríbela de nuevo, por favor.\nRegiones: ' + this.sec.REGION_NAMES.join(', ') + '.');
         return true;
       }
       await this.db.upsertProfile(senderId, { region, onboarding_step: 3 });
@@ -2580,9 +2592,9 @@ class InseBot {
         return;
       }
       case 'region': {
-        const region = security.extractRegion(text);
+        const region = this.sec.extractRegion(text);
         if (!region) {
-          await reply('No reconocí la región. Escríbela de nuevo.\nRegiones: ' + security.REGION_NAMES.join(', ') + '.');
+          await reply('No reconocí la región. Escríbela de nuevo.\nRegiones: ' + this.sec.REGION_NAMES.join(', ') + '.');
           return;
         }
         await go(
@@ -2700,7 +2712,7 @@ class InseBot {
     switch (command.name) {
       case 'menu':
       case 'ayuda':
-        await reply(helpText(this.config.botName));
+        await reply((this.spec && this.spec.helpText) ? this.spec.helpText(this.config.botName) : helpText(this.config.botName));
         return;
 
       case 'perfil': {
@@ -2889,9 +2901,9 @@ class InseBot {
 
   async handleProvidersCommand({ command, isGroup, senderId, reply }) {
     const args = command.args || '';
-    let category = security.detectCategory(args);
+    let category = this.sec.detectCategory(args);
     if (category === 'general') category = null;
-    const region = security.extractRegion(args);
+    const region = this.sec.extractRegion(args);
 
     let providers = await this.db.findProviders({ category, region, limit: 5 });
     if (!providers.length && (category || region)) {
@@ -3147,8 +3159,9 @@ class InseBot {
 
       const mention = security.mentionTag(p);
       const welcomeParts = [
-        `👋 ¡Bienvenido/a, ${mention}! Soy *INSE AI*, el asistente del grupo.`,
-        'Aquí compartimos dudas de instalaciones eléctricas y normativa SEC entre colegas (sin enlaces externos ni contactos personales, por favor).'
+        (this.spec && this.spec.welcomeText)
+          ? this.spec.welcomeText(mention, groupName, this.config.welcomeDm, this.config.onboardingOnAdd)
+          : `👋 ¡Bienvenido/a, ${mention}! Soy *INSE AI*, el asistente del grupo.\n\nAquí compartimos dudas de instalaciones eléctricas y normativa SEC entre colegas (sin enlaces externos ni contactos personales, por favor).`
       ];
       if (this.config.welcomeDm && this.config.onboardingOnAdd) {
         welcomeParts.push('Te escribí por privado para conocerte.');
@@ -3185,24 +3198,24 @@ function todayKey() {
 
 async function main() {
   const panelModule = require('./panel');
+  const { AccountManager } = require('./accounts');
   const logger = panelModule.createLogger(process.env.LOG_LEVEL || 'info');
-  const config = loadConfig();
 
-  if (!fs.existsSync(config.sessionsDir)) fs.mkdirSync(config.sessionsDir, { recursive: true });
+  const accountManager = new AccountManager();
+  accountManager.load();
+  await accountManager.startAll();
 
-  const db = new Database(config.dbPath);
-  await db.init();
-  logger.info({ db: config.dbPath, driver: db.driver, sessions: config.sessionsDir }, 'Base de datos lista');
+  logger.info({ accounts: accountManager.list().length }, 'Cuentas de WhatsApp cargadas');
 
-  const bot = new InseBot({ db, config, logger });
-  await bot.start();
+  const activeBot = () => accountManager.getActive(process.env.ACTIVE_ACCOUNT_ID);
 
   let panel = null;
   if (String(process.env.PANEL_ENABLED || '1') !== '0') {
     try {
       panel = panelModule.createPanelServer({
-        bot,
+        getBot: activeBot,
         logger,
+        accountManager,
         reloadConfig: () => loadConfig()
       });
       const panelUrl = await panel.start();
@@ -3224,7 +3237,7 @@ async function main() {
       /* noop */
     }
     try {
-      await bot.stop();
+      await accountManager.stopAll();
     } catch (_) {
       /* noop */
     }

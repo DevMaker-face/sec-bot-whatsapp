@@ -15,6 +15,7 @@
 
 require('dotenv').config();
 const security = require('./security');
+const specialties = require('./specialties');
 
 // Gemini 2.0 Flash fue apagado el 2026-06-01 (docs: deprecations). Reemplazo oficial: 3.6 Flash.
 const DEFAULT_MODEL = 'gemini-3.6-flash';
@@ -22,6 +23,29 @@ const DEFAULT_MODEL = 'gemini-3.6-flash';
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 const CATEGORIES = ['emergencia', 'certificacion', 'solar', 'automatizacion', 'motores', 'proyectos', 'mantencion', 'materiales', 'instalacion', 'general'];
+
+/**
+ * Devuelve las funciones de seguridad de la especialidad indicada, o el perfil
+ * SEC por defecto cuando no se especifica. Permite adaptar prompts y textos
+ * al rubro de cada cuenta (multi-account).
+ */
+function securityFor(specialty) {
+  if (!specialty) return security;
+  const s = security.createSecurity(specialty);
+  return s || security;
+}
+
+/**
+ * Devuelve la lista de categorías válidas para la especialidad, o las
+ * categorías eléctricas por defecto.
+ */
+function categoriesFor(specialty) {
+  const spec = specialties.getSpecialty(specialty);
+  if (spec && spec.categoryKeywords && spec.categoryKeywords.length) {
+    return spec.categoryKeywords.map((c) => c.category);
+  }
+  return CATEGORIES;
+}
 
 let _client = null;
 let _sdk = null;
@@ -293,15 +317,17 @@ function buildKnowledgeBlock(knowledge) {
  * @returns {Promise<{text: string, unknown: boolean, raw: string}>}
  */
 async function askTechnical({ question, knowledge = [], userContext = {}, threadContext = [] }) {
+  const specialty = userContext && userContext.specialty;
+  const sec = securityFor(specialty);
   const sys = [
-    security.SYSTEM_PROMPT,
+    sec.SYSTEM_PROMPT,
     '',
     'TAREA: Responde la consulta técnica del usuario como INSE AI.',
     'Usa exclusivamente los Pliegos Técnicos RIC oficiales de la SEC (Chile) y la BASE DE CONOCIMIENTO VALIDADA entregada. Si el dato no está respaldado, responde exactamente: "' +
-      security.IMMUTABLE.NO_SPEC +
+      sec.IMMUTABLE.NO_SPEC +
       '"',
     'No inventes artículos, números de norma, plazos, valores ni procedimientos. Si la pregunta no es del rubro eléctrico chileno, responde exactamente: "' +
-      security.IMMUTABLE.OUT_OF_TOPIC +
+      sec.IMMUTABLE.OUT_OF_TOPIC +
       '"',
     'Extensión máxima: 160 palabras. Español de Chile. Sin markdown complejo.'
   ];
@@ -376,15 +402,17 @@ function heuristicClassify(text) {
   };
 }
 
-async function classifyMessage(text) {
+async function classifyMessage(text, specialty) {
   const fallback = heuristicClassify(text);
   if (!isConfigured()) return fallback;
 
+  const sec = securityFor(specialty);
+  const cats = categoriesFor(specialty);
   const sys = [
-    security.IDENTITY_PROMPT,
+    sec.IDENTITY_PROMPT,
     'Clasifica el mensaje de un grupo de WhatsApp de instaladores eléctricos de Chile.',
     'Responde SOLO un JSON válido con esta forma:',
-    '{"topic":"technical|commercial|greeting|offtopic|other","is_question":true,"needs_provider":false,"offers_service":false,"category":"emergencia|certificacion|solar|automatizacion|motores|proyectos|mantencion|materiales|instalacion|general","region":"nombre de región de Chile o null"}',
+    `{"topic":"technical|commercial|greeting|offtopic|other","is_question":true,"needs_provider":false,"offers_service":false,"category":"${cats.join('|')}","region":"nombre de región de Chile o null"}`,
     '- needs_provider=true SOLO si el usuario pide recomendarle/contactar a un electricista, instalador o proveedor.',
     '- offers_service=true SOLO si el usuario ofrece sus servicios eléctricos o quiere anunciarse.',
     '- topic=offtopic si el mensaje no trata de electricidad, normativa SEC/RIC, instalaciones o rubro afín (política, deportes, farándula, etc.).'
@@ -401,7 +429,7 @@ async function classifyMessage(text) {
     });
     const parsed = extractJson(raw);
     if (!parsed || typeof parsed !== 'object') return fallback;
-    const category = CATEGORIES.includes(parsed.category) ? parsed.category : fallback.category;
+    const category = cats.includes(parsed.category) ? parsed.category : fallback.category;
     return {
       topic: ['technical', 'commercial', 'greeting', 'offtopic', 'other'].includes(parsed.topic) ? parsed.topic : fallback.topic,
       is_question: Boolean(parsed.is_question),
@@ -553,19 +581,21 @@ function heuristicIntent({ text = '', chatType = 'group', addressed = false, quo
  * Clasificación de intención con IA (JSON, thinking mínimo). Cae al clasificador
  * heurístico si la IA no está disponible o falla.
  */
-async function classifyIntent({ text = '', chatType = 'group', addressed = false, quotedHuman = false, threadContext = [] } = {}) {
+async function classifyIntent({ text = '', chatType = 'group', addressed = false, quotedHuman = false, threadContext = [], specialty } = {}) {
   const heuristic = heuristicIntent({ text, chatType, addressed, quotedHuman });
   if (!isConfigured()) return heuristic;
 
+  const sec = securityFor(specialty);
+  const cats = categoriesFor(specialty);
   const sys = [
-    security.IDENTITY_PROMPT,
-    'Eres el enrutador de intenciones de INSE AI, asistente de un grupo de WhatsApp de instaladores eléctricos chilenos (SEC / Pliegos RIC).',
-    'Decide si el mensaje requiere que INSE AI responda ahora, según la INTENCIÓN del usuario y el contexto.',
+    sec.IDENTITY_PROMPT,
+    'Eres el enrutador de intenciones de un grupo de WhatsApp de instaladores eléctricos chilenos (SEC / Pliegos RIC).',
+    'Decide si el mensaje requiere que el asistente responda ahora, según la INTENCIÓN del usuario y el contexto.',
     'Responde SOLO JSON: {"intent":"technical_question|provider_search|service_offer|register_provider|list_providers|profile|reputation|leaderboard|help|admin|greeting|thanks|human_conversation|smalltalk|off_topic","should_respond":true|false,"confidence":0.0,"category":"' +
-      CATEGORIES.join('|') +
+      cats.join('|') +
       '","region":"región de Chile o null"}',
     'Reglas:',
-    '- should_respond=true si el mensaje pide ayuda técnica eléctrica/normativa SEC/RIC, busca un proveedor o electricista, ofrece servicios eléctricos, o pide algo propio de INSE AI (perfil, voltios, ranking, registrar proveedor, lista de proveedores, ayuda).',
+    '- should_respond=true si el mensaje pide ayuda técnica eléctrica/normativa SEC/RIC, busca un proveedor o electricista, ofrece servicios eléctricos, o pide algo propio del asistente (perfil, voltios, ranking, registrar proveedor, lista de proveedores, ayuda).',
     '- should_respond=false para conversación casual entre miembros, saludos o agradecimientos NO dirigidos al bot, respuestas entre humanos (quotedHuman=true), temas ajenos al rubro o mensajes demasiado ambiguos.',
     '- Si el mensaje responde o aporta una solución técnica a otro miembro (no pregunta ni pide nada al bot), should_respond=false.',
     '- En grupos sin mención explícita, responde solo si la intención del usuario claramente necesita al asistente.',
@@ -628,7 +658,7 @@ async function classifyIntent({ text = '', chatType = 'group', addressed = false
       intent,
       should_respond: Boolean(parsed.should_respond),
       confidence: conf,
-      category: CATEGORIES.includes(parsed.category) ? parsed.category : heuristic.category,
+      category: cats.includes(parsed.category) ? parsed.category : heuristic.category,
       region: security.extractRegion(parsed.region || '') || heuristic.region,
       needs_provider: intent === 'provider_search' || heuristic.needs_provider,
       offers_service: intent === 'service_offer' || heuristic.offers_service,
@@ -686,18 +716,19 @@ function heuristicConversationReply({ text = '', stage = 'interview' } = {}) {
  * registro de proveedor, pregunta o entrega el dato pedido.
  * @returns {Promise<{action: string, confidence: number, source: string}>}
  */
-async function inferConversationReply({ text = '', stage = 'interview', lastBotMessage = '' } = {}) {
+async function inferConversationReply({ text = '', stage = 'interview', lastBotMessage = '', specialty } = {}) {
   const heuristic = heuristicConversationReply({ text, stage });
   if (!isConfigured()) return heuristic;
 
+  const sec = securityFor(specialty);
   const stageHint =
     stage === 'provider_offer'
       ? 'El bot acaba de preguntar al usuario si ofrece servicios y quiere registrarse como proveedor verificado.'
       : `El bot está haciendo una entrevista breve a un miembro nuevo del grupo (etapa: ${stage}).`;
 
   const sys = [
-    security.IDENTITY_PROMPT,
-    'Eres el intérprete conversacional de INSE AI en un chat privado con un instalador eléctrico chileno.',
+    sec.IDENTITY_PROMPT,
+    'Eres el intérprete conversacional de un chat privado con un instalador eléctrico chileno.',
     'Analiza la RESPUESTA del usuario según el sentido de la conversación, no por palabras sueltas.',
     'Responde SOLO JSON: {"action":"end|accept|decline|question|answer|other","confidence":0.0}',
     'Acciones:',
@@ -747,12 +778,13 @@ async function inferConversationReply({ text = '', stage = 'interview', lastBotM
 /**
  * Elige el proveedor más idóneo de la lista. Devuelve {providerId, reason} o null.
  */
-async function matchmake({ query, category = null, region = null, providers = [] }) {
+async function matchmake({ query, category = null, region = null, providers = [], specialty } = {}) {
   if (!Array.isArray(providers) || !providers.length) return null;
   if (providers.length === 1) {
     return { providerId: providers[0].id, reason: 'Es el proveedor verificado que mejor coincide con tu solicitud.' };
   }
 
+  const sec = securityFor(specialty);
   if (isConfigured()) {
     try {
       const list = providers
@@ -769,7 +801,7 @@ async function matchmake({ query, category = null, region = null, providers = []
           pro: Boolean(p.is_pro)
         }));
       const sys = [
-        security.IDENTITY_PROMPT,
+        sec.IDENTITY_PROMPT,
         'Eres el matchmaker comercial de INSE AI. Selecciona el proveedor más idóneo para la consulta.',
         'Prioriza: coincidencia de región y comuna, categoría, especialidad, certificación SEC y estado Pro.',
         'Responde SOLO JSON: {"providerId": <id numérico o null>, "reason": "explicación breve (máx 25 palabras)"}.'
@@ -815,14 +847,16 @@ function heuristicProviderFields(text) {
 /**
  * Extrae categoría/especialidad/descripción desde la descripción libre del proveedor.
  */
-async function inferProviderFields(text) {
+async function inferProviderFields(text, specialty) {
   const fallback = heuristicProviderFields(text);
   if (!isConfigured()) return fallback;
+  const sec = securityFor(specialty);
+  const cats = categoriesFor(specialty);
   try {
     const sys = [
-      security.IDENTITY_PROMPT,
+      sec.IDENTITY_PROMPT,
       'Extrae los datos comerciales del texto de un proveedor de servicios eléctricos en Chile.',
-      'Categorías válidas: ' + CATEGORIES.join(', ') + '.',
+      'Categorías válidas: ' + cats.join(', ') + '.',
       'Responde SOLO JSON: {"category":"...","specialty":"máx 10 palabras","description":"resumen máx 35 palabras en tercera persona"}'
     ].join('\n');
     const { text: raw } = await generate({
@@ -836,7 +870,7 @@ async function inferProviderFields(text) {
     const parsed = extractJson(raw);
     if (!parsed) return fallback;
     return {
-      category: CATEGORIES.includes(parsed.category) ? parsed.category : fallback.category,
+      category: cats.includes(parsed.category) ? parsed.category : fallback.category,
       specialty: String(parsed.specialty || fallback.specialty).slice(0, 90),
       description: security.filterOutput(String(parsed.description || fallback.description), security.getSecretValues()).slice(0, 240)
     };
@@ -880,9 +914,10 @@ function extractSourcesFromGrounding(groundingChunks, text) {
  * Búsqueda autónoma en internet de manuales, fichas técnicas o normativa.
  * @returns {Promise<{text: string, sources: {title:string, uri:string}[]}>}
  */
-async function researchWeb({ question }) {
+async function researchWeb({ question, specialty } = {}) {
+  const sec = securityFor(specialty);
   const sys = [
-    security.SYSTEM_PROMPT,
+    sec.SYSTEM_PROMPT,
     '',
     'TAREA: Investiga en internet para ayudar a un instalador eléctrico chileno con la consulta que no pudo responderse solo con los Pliegos RIC.',
     'Busca manuales, fichas técnicas, guías oficiales, normativa SEC o documentación de fabricantes que respondan la consulta.',
@@ -911,19 +946,21 @@ async function researchWeb({ question }) {
  * Propone una respuesta corregida a partir de un 👎 o genera una entrada canónica
  * a partir de un 👍. Devuelve {question, answer, category} o null.
  */
-async function improveFromFeedback({ question, answer, feedback = 'dislike', note = '' }) {
+async function improveFromFeedback({ question, answer, feedback = 'dislike', note = '', specialty } = {}) {
   if (!isConfigured()) return null;
   const positive = feedback === 'like';
+  const sec = securityFor(specialty);
+  const cats = categoriesFor(specialty);
   const sys = [
-    security.SYSTEM_PROMPT,
+    sec.SYSTEM_PROMPT,
     '',
     positive
       ? 'TAREA: La comunidad aprobó esta respuesta con 👍. Redáctala como una entrada de conocimiento canónica, breve y reutilizable.'
       : 'TAREA: La comunidad rechazó esta respuesta con 👎. Propón una respuesta corregida, breve y verificable según los Pliegos Técnicos RIC. Si no tienes certeza del dato correcto, usa exactamente "' +
-        security.IMMUTABLE.NO_SPEC +
+        sec.IMMUTABLE.NO_SPEC +
         '" y no inventes.',
     'Responde SOLO JSON: {"question":"pregunta normalizada (máx 160 caracteres)","answer":"respuesta (máx 600 caracteres)","category":"' +
-      CATEGORIES.join('|') +
+      cats.join('|') +
       '"}',
     'Si no es posible generar una entrada útil, responde {"question":null}.'
   ].join('\n');
