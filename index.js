@@ -23,6 +23,7 @@ const pino = require('pino');
 const { Database, DEFAULT_DB_FILE } = require('./database');
 const gemini = require('./gemini');
 const security = require('./security');
+const context = require('./context');
 
 // Baileys 7.x es ESM-only: se carga con import() dinámico desde CommonJS (ver docs/migration/v7).
 let _baileysPromise = null;
@@ -77,7 +78,15 @@ function loadConfig(overrides = {}) {
       perUserCooldownMs: Math.max(0, Number(env.INTENT_USER_COOLDOWN_MS || 3000)),
       maxPerChat: Math.max(1, Number(env.INTENT_MAX_PER_CHAT || 8)),
       windowMs: Math.max(10000, Number(env.INTENT_WINDOW_MS || 60000)),
-      continuationMs: Math.max(0, Number(env.INTENT_CONTINUATION_MS || 120000))
+      continuationMs: Math.max(0, Number(env.INTENT_CONTINUATION_MS || 120000)),
+      // Espera antes de responder una consulta no dirigida al bot: deja que los
+      // humanos del grupo respondan primero (0 = responde de inmediato).
+      waitForHumanMs: Math.max(0, Number(env.INTENT_WAIT_HUMAN_MS ?? 45000)),
+      // Cierre de hilos de tema: por inactividad o por desinterés (un solo participante).
+      threadIdleMs: Math.max(1000, Number(env.INTENT_THREAD_IDLE_MS || 180000)),
+      threadNoInterestMs: Math.max(1000, Number(env.INTENT_THREAD_NO_INTEREST_MS || 90000)),
+      // Aprendizaje de señales implícitas de los usuarios (insistencia, rechazo)
+      learningEnabled: env.INTENT_LEARNING !== '0'
     },
     researchTimeoutMs: Math.max(15000, Number(env.RESEARCH_TIMEOUT_MS || 90000)),
     bubbleMaxLen: Math.max(200, Number(env.BUBBLE_MAX_LEN || 650)),
@@ -292,7 +301,16 @@ class InseBot {
     this.lastChatSendAt = new Map(); // chatId -> ts
     this.intentCooldown = new Map(); // `${chatId}:${userId}` -> ts (anti-flood de respuestas por intención)
     this.intentWindow = new Map(); // chatId -> [ts] (ventana deslizante de respuestas por intención)
-    this.lastBotPrompt = new Map(); // chatId -> { userId, ts } (continuidad conversacional en grupo)
+    this.lastBotPrompt = new Map(); // chatId -> { userId, ts, threadId, text } (continuidad conversacional en grupo)
+    // Contextos múltiples de participación (hilos de tema) y señales implícitas
+    this.contextTracker = new context.ContextTracker({
+      idleMs: Number(config?.intent?.threadIdleMs ?? 180000),
+      noInterestMs: Number(config?.intent?.threadNoInterestMs ?? 90000)
+    });
+    this.pendingIntents = new Map(); // chatId -> Map(id -> pregunta en espera de respuesta humana)
+    this.ignoredIntents = new Map(); // chatId -> [{ userId, text, threadId, ts }] (mensajes evaluados que no se respondieron)
+    this.lastIntentReply = new Map(); // chatId -> { userId, text, ts } (última respuesta proactiva por intención)
+    this._learnedCache = null; // caché de señales aprendidas { ts, rows }
     this.pruneTimer = null;
     this.reconnectTimer = null;
     this.reconnectAttempt = 0;
@@ -483,6 +501,20 @@ class InseBot {
     }
     const continuationMs = this.config.intent?.continuationMs || 120000;
     for (const [k, entry] of this.lastBotPrompt) if (now - entry.ts > continuationMs) this.lastBotPrompt.delete(k);
+    for (const [k, list] of this.ignoredIntents) {
+      const fresh = list.filter((x) => now - x.ts < 10 * 60 * 1000);
+      if (fresh.length) this.ignoredIntents.set(k, fresh);
+      else this.ignoredIntents.delete(k);
+    }
+    for (const [k, entry] of this.lastIntentReply) if (now - entry.ts > continuationMs * 2) this.lastIntentReply.delete(k);
+    try {
+      const closedThreads = this.contextTracker.tick(now);
+      for (const t of closedThreads) {
+        this.logger.debug({ chatId: t.chatId, threadId: t.id, reason: t.closeReason }, 'Hilo de conversación cerrado');
+      }
+    } catch (_) {
+      /* no crítico */
+    }
   }
 
   isDuplicate(messageId) {
@@ -728,7 +760,21 @@ class InseBot {
     });
     const { messageIds } = await this.sendHuman(chatId, response, { mentions, quote, maxBubbles });
     if (messageIds.length) await this.db.addBotMessages(messageIds, interactionId);
-    if (chatType === 'group') this.lastBotPrompt.set(chatId, { userId, ts: Date.now() });
+    if (chatType === 'group') {
+      let threadId = null;
+      try {
+        threadId = this.contextTracker.findThread(chatId, message)?.id || null;
+      } catch (_) {
+        /* no crítico */
+      }
+      this.lastBotPrompt.set(chatId, {
+        ...(this.lastBotPrompt.get(chatId) || {}),
+        userId,
+        ts: Date.now(),
+        text: String(message || ''),
+        threadId
+      });
+    }
     return { interactionId, messageIds };
   }
 
@@ -815,13 +861,34 @@ class InseBot {
     }
 
     const isDM = !isGroup;
+    let threadObs = null;
+    if (isGroup && text && parsed.type === 'text') {
+      // Contexto de grupo: ubica el mensaje en su hilo de tema (varias
+      // conversaciones intercaladas) y detecta si cambió de tema.
+      threadObs = this.observeGroupContext({ chatId, senderId, senderName, text });
+      // "No te pregunté" / "no era para ti": rechazo a una intervención del bot
+      if (this.handleRejectionSignal(chatId, text)) return;
+    }
     const addressed = isDM || this.isAddressedToBot({ msg, text, contextInfo, parsed });
 
     if (addressed) {
+      if (isGroup) this.cancelPendingIntentsForUser(chatId, senderId, 'addressed');
       await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
       return;
     }
     if (!isGroup || !text || parsed.type !== 'text') return;
+
+    // Señales implícitas sobre preguntas en espera de respuesta humana
+    const consumed = await this.resolvePendingIntentsOnMessage({
+      msg,
+      chatId,
+      senderId,
+      senderName,
+      text,
+      contextInfo,
+      parsed
+    });
+    if (consumed) return;
 
     // Modo clásico: responde automáticamente solo preguntas del rubro en grupo.
     if (this.config.groupReplyMode === 'all') {
@@ -833,14 +900,22 @@ class InseBot {
     }
     if (this.config.groupReplyMode !== 'intent') return;
 
-    // Continuidad: si el bot acaba de responder a esta persona en el grupo, su
-    // siguiente mensaje se atiende como parte de la misma conversación.
-    if (this.isIntentContinuation(chatId, senderId)) {
+    // Cambio de tema: si el usuario se fue a otro hilo, no arrastrar la conversación anterior.
+    const threadId = threadObs?.thread?.id || null;
+    if (threadObs?.shifted) {
+      this.lastBotPrompt.delete(chatId);
+      this.logger.debug({ chatId, senderId, threadId }, 'Cambio de tema detectado en el grupo');
+    }
+
+    // Continuidad: si el bot acaba de responder a esta persona en el mismo hilo,
+    // su siguiente mensaje se atiende como parte de la misma conversación.
+    if (this.isIntentContinuation(chatId, senderId, threadId, text)) {
+      this.noteProactiveReply(chatId, { userId: senderId, text, threadId });
       await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
       return;
     }
 
-    await this.maybeHandleByIntent({ msg, chatId, senderId, senderAltId, senderName, text, parsed, contextInfo });
+    await this.maybeHandleByIntent({ msg, chatId, senderId, senderAltId, senderName, text, parsed, contextInfo, threadId });
   }
 
   mentionsBot(contextInfo, text) {
@@ -970,7 +1045,7 @@ class InseBot {
 
   // ------------------------- Interacción basada en intención -------------------------
 
-  isIntentContinuation(chatId, userId) {
+  isIntentContinuation(chatId, userId, threadId = null, text = '') {
     const entry = this.lastBotPrompt.get(chatId);
     if (!entry) return false;
     const ttl = this.config.intent?.continuationMs ?? 120000;
@@ -978,7 +1053,347 @@ class InseBot {
       this.lastBotPrompt.delete(chatId);
       return false;
     }
-    return entry.userId === userId;
+    if (entry.userId !== userId) return false;
+    // Multi-tema: si el mensaje pertenece a otro hilo, no es continuación.
+    if (entry.threadId && threadId && entry.threadId !== threadId) return false;
+    // Si el mensaje trae otro tema (sin relación con el anterior y no es un
+    // seguimiento corto), se corta la continuidad para no caer en un bucle.
+    if (entry.text && text) {
+      const kws = context.keywordsOf(text).length;
+      if (kws >= 2 && !context.isShortFollowUp(text) && context.similarity(entry.text, text) < 0.15) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // ------------------------- Contexto, aprendizaje y espera -------------------------
+
+  observeGroupContext({ chatId, senderId, senderName, text }) {
+    try {
+      const category = security.classifyTopic(text).category || 'general';
+      const obs = this.contextTracker.observe(chatId, { userId: senderId, name: senderName, text, category });
+      for (const t of obs.closed) {
+        this.logger.debug({ chatId, threadId: t.id, reason: t.closeReason }, 'Hilo de conversación cerrado');
+      }
+      return obs;
+    } catch (err) {
+      this.logger.debug({ err: err?.message }, 'Error actualizando contexto de grupo');
+      return null;
+    }
+  }
+
+  /** Registra que el bot respondió por iniciativa propia (para señales de rechazo). */
+  noteProactiveReply(chatId, { userId, text, threadId = null }) {
+    const now = Date.now();
+    this.lastIntentReply.set(chatId, { userId, text, ts: now });
+    const prev = this.lastBotPrompt.get(chatId) || {};
+    this.lastBotPrompt.set(chatId, { ...prev, userId, ts: now, threadId, text });
+  }
+
+  /**
+   * Los usuarios le hacen saber al bot que no correspondía intervenir
+   * ("no te pregunté", "no era para ti"). Se aprende a no intervenir en ese
+   * tema similar y se guarda silencio.
+   */
+  handleRejectionSignal(chatId, text) {
+    if (!security.detectRejection(text).detected) return false;
+    const last = this.lastIntentReply.get(chatId);
+    if (!last) return false;
+    const ttl = this.config.intent?.continuationMs ?? 120000;
+    this.lastIntentReply.delete(chatId);
+    this.lastBotPrompt.delete(chatId);
+    if (Date.now() - last.ts > ttl) return false;
+    this.learnIntentSignal(last.text, 'suppress', 1).catch(() => {});
+    this.logger.info(
+      { chatId, pattern: context.patternOf(last.text) },
+      'Rechazo a una respuesta no solicitada: se aprende a no intervenir en ese tema'
+    );
+    return true;
+  }
+
+  async loadLearnedSignals() {
+    if (this.config.intent?.learningEnabled === false) return [];
+    const now = Date.now();
+    if (this._learnedCache && now - this._learnedCache.ts < 30000) return this._learnedCache.rows;
+    let rows = [];
+    try {
+      rows = await this.db.listIntentSignals({ scope: 'global', limit: 200 });
+    } catch (_) {
+      rows = [];
+    }
+    this._learnedCache = { ts: now, rows };
+    return rows;
+  }
+
+  /** Ajusta la decisión de responder según interacciones previas de los usuarios. */
+  adjustIntentWithLearning(intent, text, signals) {
+    if (!intent || !Array.isArray(signals) || !signals.length) return intent;
+    const minConfidence = this.config.intent?.minConfidence ?? 0.75;
+    const kws = new Set(context.keywordsOf(text));
+    if (!kws.size) return intent;
+    let boost = 0;
+    let suppress = 0;
+    const learned = [];
+    for (const row of signals) {
+      if (row.scope && row.scope !== 'global') continue;
+      const pat = String(row.pattern || '').split(' ').filter(Boolean);
+      if (!pat.length) continue;
+      const shared = pat.filter((t) => kws.has(t)).length;
+      if (shared / pat.length < 0.75) continue;
+      const w = Math.min(3, Math.abs(Number(row.weight) || 1));
+      if (row.signal === 'must_respond') {
+        boost += 0.06 * w;
+        learned.push('must_respond');
+      } else if (row.signal === 'suppress') {
+        suppress += 0.12 * w;
+        learned.push('suppress');
+      }
+    }
+    if (boost > 0) {
+      intent.confidence = Math.min(0.99, (Number(intent.confidence) || 0) + Math.min(0.2, boost));
+      if (['smalltalk', 'other', 'human_conversation', 'off_topic'].includes(intent.intent) && !intent.command) {
+        const topic = security.classifyTopic(text);
+        if (topic.allowed && topic.onScore > 0) {
+          intent.intent = 'technical_question';
+          intent.category = topic.category || intent.category || 'general';
+        }
+      }
+      if (!['off_topic', 'smalltalk', 'human_conversation'].includes(intent.intent)) intent.should_respond = true;
+    }
+    if (suppress > 0) {
+      intent.confidence = Math.max(0, (Number(intent.confidence) || 0) - Math.min(0.36, suppress));
+      if (!intent.command && intent.confidence < minConfidence) intent.should_respond = false;
+    }
+    if (learned.length) intent.learned = [...new Set(learned)];
+    return intent;
+  }
+
+  async learnIntentSignal(text, signal, delta = 1) {
+    if (this.config.intent?.learningEnabled === false) return null;
+    const pattern = context.patternOf(text);
+    if (!pattern) return null;
+    try {
+      await this.db.bumpIntentSignal({ scope: 'global', pattern, signal, delta });
+      this._learnedCache = null;
+      this.logger.info({ pattern, signal, delta }, 'Señal de intención aprendida');
+      return pattern;
+    } catch (err) {
+      this.logger.warn({ err: err?.message, signal }, 'No se pudo guardar la señal de intención');
+      return null;
+    }
+  }
+
+  /** Recuerda un mensaje evaluado que no se respondió, por si el usuario insiste. */
+  rememberIgnoredIfCandidate({ chatId, userId, text, heuristic, quotedHuman = false, threadId = null }) {
+    if (quotedHuman) return;
+    const topic = security.classifyTopic(text);
+    const esc = security.detectEscalation(text);
+    const worth =
+      heuristic?.intent === 'technical_question' ||
+      heuristic?.intent === 'provider_search' ||
+      (topic.allowed && topic.onScore > 0 && gemini.looksLikeQuestion(text)) ||
+      (esc.detected && topic.onScore > 0);
+    if (!worth) return;
+    const list = (this.ignoredIntents.get(chatId) || []).filter((x) => Date.now() - x.ts < 10 * 60 * 1000);
+    if (list.some((x) => x.userId === userId && context.similarity(x.text, text) >= 0.6)) return;
+    list.push({ userId, text, threadId, ts: Date.now() });
+    while (list.length > 12) list.shift();
+    this.ignoredIntents.set(chatId, list);
+  }
+
+  /** ¿El usuario está repitiendo o reclamando por algo que el bot dejó pasar? */
+  findIgnoredCandidate(chatId, userId, text) {
+    const list = (this.ignoredIntents.get(chatId) || []).filter((x) => Date.now() - x.ts < 10 * 60 * 1000);
+    if (list.length) this.ignoredIntents.set(chatId, list);
+    else this.ignoredIntents.delete(chatId);
+    const hit = list.find((x) => x.userId === userId && context.similarity(x.text, text) >= 0.45);
+    if (hit) return hit;
+    if (security.detectEscalation(text).detected) {
+      const own = list.filter((x) => x.userId === userId);
+      const recent = own.filter((x) => Date.now() - x.ts < 2 * 60 * 1000);
+      if (recent.length) return recent[recent.length - 1];
+    }
+    return null;
+  }
+
+  consumeIgnoredCandidate(chatId, candidate) {
+    const list = this.ignoredIntents.get(chatId);
+    if (!list) return;
+    const rest = list.filter((x) => x !== candidate);
+    if (rest.length) this.ignoredIntents.set(chatId, rest);
+    else this.ignoredIntents.delete(chatId);
+  }
+
+  /** Tiempo de espera para que humanos del grupo respondan antes de intervenir. */
+  pendingWaitMs(intent) {
+    const cfg = this.config.intent || {};
+    const wait = cfg.waitForHumanMs ?? 45000;
+    if (!(wait > 0)) return 0;
+    if (!intent || intent.command || intent.escalation || intent.repeated) return 0;
+    // Solo consultas abiertas a la comunidad; los pedidos propios (perfil,
+    // voltios, registrar, oferta) y las órdenes se atienden de inmediato.
+    if (!['technical_question', 'provider_search'].includes(intent.intent)) return 0;
+    return wait;
+  }
+
+  schedulePendingIntent({ msg, chatId, senderAltId = '', senderId, senderName, text, parsed, contextInfo, intent, threadId = null }) {
+    const waitMs = this.pendingWaitMs(intent);
+    let map = this.pendingIntents.get(chatId);
+    if (!map) {
+      map = new Map();
+      this.pendingIntents.set(chatId, map);
+    }
+    for (const other of map.values()) {
+      if (context.similarity(other.text, text) >= 0.75) {
+        this.logger.debug({ chatId, pendingId: other.id }, 'Pregunta similar ya en espera: no se duplica');
+        return other;
+      }
+    }
+    const entry = {
+      id: String(msg?.key?.id || `${chatId}:${Date.now()}`),
+      msgId: msg?.key?.id || '',
+      chatId,
+      userId: senderId,
+      senderAltId,
+      userName: senderName,
+      text,
+      parsed,
+      msg,
+      contextInfo,
+      intent,
+      threadId,
+      keySet: new Set(context.keywordsOf(text)),
+      ts: Date.now(),
+      timer: null,
+      fired: false,
+      cancelled: false
+    };
+    entry.timer = setTimeout(() => {
+      this.firePendingIntent(entry, { reason: 'no_human_answer' }).catch((err) =>
+        this.logger.warn({ err: err?.message }, 'Error respondiendo intención diferida')
+      );
+    }, waitMs);
+    if (entry.timer.unref) entry.timer.unref();
+    map.set(entry.id, entry);
+    this.logger.info(
+      { chatId, userId: senderId, intent: intent.intent, waitMs },
+      'Pregunta en espera: se da tiempo para que respondan humanos del grupo'
+    );
+    return entry;
+  }
+
+  cancelPendingIntent(entry, reason = 'cancelled') {
+    if (!entry || entry.cancelled) return;
+    entry.cancelled = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    const map = this.pendingIntents.get(entry.chatId);
+    if (map) {
+      map.delete(entry.id);
+      if (!map.size) this.pendingIntents.delete(entry.chatId);
+    }
+    this.logger.debug({ chatId: entry.chatId, userId: entry.userId, reason }, 'Pregunta en espera cancelada');
+  }
+
+  cancelPendingIntentsForUser(chatId, userId, reason = 'addressed') {
+    const map = this.pendingIntents.get(chatId);
+    if (!map) return;
+    for (const entry of [...map.values()]) {
+      if (entry.userId === userId) this.cancelPendingIntent(entry, reason);
+    }
+  }
+
+  /**
+   * Procesa la actividad humana del grupo respecto de las preguntas en espera:
+   *  - el autor insiste o repite → la falta de respuesta es clara: se responde
+   *    ya y se aprende que ese patrón merece respuesta;
+   *  - otro miembro echa una mano → hay respuesta humana: el bot se calla y
+   *    aprende a esperar;
+   *  - otro miembro pregunta lo mismo → la consulta interesa: se responde y se aprende.
+   * @returns {Promise<boolean>} true si el mensaje actual quedó consumido por la respuesta.
+   */
+  async resolvePendingIntentsOnMessage({ msg, chatId, senderId, text, contextInfo, parsed }) {
+    void msg;
+    void parsed;
+    const map = this.pendingIntents.get(chatId);
+    if (!map || !map.size) return false;
+    const clean = String(text || '').trim();
+    if (!clean) return false;
+    const escalation = security.detectEscalation(clean);
+    const cleanKws = new Set(context.keywordsOf(clean));
+    const isQuestion = gemini.looksLikeQuestion(clean) || /[?¿]/.test(clean);
+    const topic = security.classifyTopic(clean);
+    const quotedParticipant = contextInfo?.participant ? normalizeJid(contextInfo.participant) : '';
+
+    for (const entry of [...map.values()]) {
+      const sim = context.similarity(entry.text, clean);
+      if (entry.userId === senderId) {
+        if (escalation.detected || sim >= 0.5) {
+          const fired = await this.firePendingIntent(entry, {
+            reason: escalation.detected ? `insiste:${escalation.reason}` : 'repite'
+          });
+          if (fired) await this.learnIntentSignal(entry.text, 'must_respond', 1);
+          return fired;
+        }
+        continue;
+      }
+      const quotedEntry = Boolean(
+        contextInfo &&
+          ((entry.msgId && contextInfo.stanzaId === entry.msgId) || (quotedParticipant && quotedParticipant === entry.userId))
+      );
+      let shared = 0;
+      for (const k of cleanKws) if (entry.keySet.has(k)) shared++;
+      const related = shared >= 1;
+      // Otro miembro pregunta lo mismo o insiste sobre lo mismo → se responde ya
+      if (sim >= 0.5 && (isQuestion || escalation.detected)) {
+        const fired = await this.firePendingIntent(entry, { reason: 'otro_usuario_pregunta' });
+        if (fired) await this.learnIntentSignal(entry.text, 'must_respond', 1);
+        return fired;
+      }
+      // Un humano respondió la consulta → el bot se queda callado y aprende a esperar
+      const helpful = security.detectHelpfulContribution(clean, { isReply: quotedEntry || related });
+      const answers = quotedEntry || (related && !isQuestion && (helpful.helpful || (topic.allowed && topic.onScore > 0)));
+      if (answers) {
+        this.cancelPendingIntent(entry, 'answered_by_human');
+        await this.learnIntentSignal(entry.text, 'wait_for_human', 1);
+        return false;
+      }
+    }
+    return false;
+  }
+
+  async firePendingIntent(entry, { reason = 'no_human_answer' } = {}) {
+    if (!entry || entry.fired || entry.cancelled) return false;
+    entry.fired = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    const map = this.pendingIntents.get(entry.chatId);
+    if (map) {
+      map.delete(entry.id);
+      if (!map.size) this.pendingIntents.delete(entry.chatId);
+    }
+    if (!this.allowIntentResponse(entry.chatId, entry.userId)) {
+      this.logger.debug({ chatId: entry.chatId, userId: entry.userId, reason }, 'Respuesta diferida limitada por anti-flood');
+      return false;
+    }
+    this.logger.info(
+      { chatId: entry.chatId, userId: entry.userId, intent: entry.intent?.intent, reason },
+      'Respuesta por intención (los humanos no respondieron o el usuario insistió)'
+    );
+    await this.dispatchIntent({
+      intent: entry.intent,
+      msg: entry.msg,
+      chatId: entry.chatId,
+      isGroup: true,
+      senderId: entry.userId,
+      senderAltId: entry.senderAltId || '',
+      senderName: entry.userName,
+      text: entry.text,
+      parsed: entry.parsed,
+      contextInfo: entry.contextInfo,
+      quote: entry.msg,
+      threadId: entry.threadId || null
+    });
+    return true;
   }
 
   /** Anti-flood para respuestas inferidas por intención (no aplica a menciones/comandos ni DM). */
@@ -1015,7 +1430,7 @@ class InseBot {
    * asistente (consulta técnica, proveedor, oferta de servicios, datos propios)
    * y responde; ignora charla casual y conversaciones entre miembros.
    */
-  async maybeHandleByIntent({ msg, chatId, senderId, senderAltId = '', senderName, text, parsed, contextInfo }) {
+  async maybeHandleByIntent({ msg, chatId, senderId, senderAltId = '', senderName, text, parsed, contextInfo, threadId = null }) {
     const clean = String(text || '').trim();
     if (!clean || clean.length < 3) return;
     const minConfidence = this.config.intent?.minConfidence ?? 0.75;
@@ -1032,15 +1447,44 @@ class InseBot {
       ((!heuristic.should_respond && this.shouldAskIntentAI({ text: clean })) ||
         (heuristic.should_respond && heuristic.confidence < minConfidence));
     if (askAI) {
-      const ai = await gemini.classifyIntent({ text: clean, chatType: 'group', addressed: false, quotedHuman });
+      const threadContext = this.contextTracker.contextFor(chatId, {
+        text: clean,
+        userId: senderId,
+        limit: 5,
+        excludeText: clean
+      });
+      const ai = await gemini.classifyIntent({ text: clean, chatType: 'group', addressed: false, quotedHuman, threadContext });
       if (ai) intent = ai;
     }
 
+    // Aprendizaje: señales implícitas acumuladas de interacciones anteriores
+    const signals = await this.loadLearnedSignals();
+    intent = this.adjustIntentWithLearning(intent, clean, signals);
+
+    // ¿El usuario insiste sobre (o repite) algo que antes se dejó pasar?
+    const repeated = this.findIgnoredCandidate(chatId, senderId, clean);
+    if (repeated) {
+      intent.repeated = true;
+      if (
+        !intent.should_respond ||
+        intent.confidence < minConfidence ||
+        ['smalltalk', 'other', 'human_conversation', 'off_topic'].includes(intent.intent)
+      ) {
+        const topic = security.classifyTopic(clean);
+        intent.intent = topic.allowed && topic.onScore > 0 ? 'technical_question' : 'help';
+        intent.category = topic.category || intent.category || 'general';
+        intent.should_respond = true;
+        intent.confidence = Math.max(Number(intent.confidence) || 0, minConfidence + 0.05);
+      }
+    }
+
     if (!intent || !intent.should_respond) {
+      this.rememberIgnoredIfCandidate({ chatId, userId: senderId, text: clean, heuristic, intent, quotedHuman, threadId });
       this.logger.debug({ chatId, senderId, intent: intent?.intent, confidence: intent?.confidence }, 'Mensaje de grupo ignorado (sin intención que requiera al bot)');
       return;
     }
     if (intent.confidence < minConfidence) {
+      this.rememberIgnoredIfCandidate({ chatId, userId: senderId, text: clean, heuristic, intent, quotedHuman, threadId });
       this.logger.debug({ chatId, senderId, intent: intent.intent, confidence: intent.confidence }, 'Intención bajo el umbral de confianza');
       return;
     }
@@ -1056,23 +1500,68 @@ class InseBot {
       this.logger.debug({ chatId, senderId }, 'Acción administrativa inferida ignorada (no admin)');
       return;
     }
+
+    // Consultas abiertas a la comunidad: primero se da tiempo a que respondan humanos
+    const waitMs = this.pendingWaitMs(intent);
+    if (waitMs > 0) {
+      this.schedulePendingIntent({
+        msg,
+        chatId,
+        senderAltId,
+        senderId,
+        senderName,
+        text: clean,
+        parsed,
+        contextInfo,
+        intent,
+        threadId
+      });
+      return;
+    }
+
     if (!this.allowIntentResponse(chatId, senderId)) {
       this.logger.debug({ chatId, senderId }, 'Respuesta por intención limitada por anti-flood');
       return;
     }
+    if (repeated) {
+      this.consumeIgnoredCandidate(chatId, repeated);
+      await this.learnIntentSignal(repeated.text, 'must_respond', 1);
+    }
 
     this.logger.info(
-      { chatId, senderId, intent: intent.intent, confidence: intent.confidence, source: intent.source },
+      {
+        chatId,
+        senderId,
+        intent: intent.intent,
+        confidence: intent.confidence,
+        source: intent.source,
+        learned: intent.learned,
+        repeated: Boolean(repeated)
+      },
       'Respuesta activada por intención'
     );
-    await this.dispatchIntent({ intent, msg, chatId, isGroup: true, senderId, senderAltId, senderName, text: clean, parsed, contextInfo, quote: msg });
+    await this.dispatchIntent({
+      intent,
+      msg,
+      chatId,
+      isGroup: true,
+      senderId,
+      senderAltId,
+      senderName,
+      text: clean,
+      parsed,
+      contextInfo,
+      quote: msg,
+      threadId
+    });
   }
 
-  async dispatchIntent({ intent, msg, chatId, isGroup, senderId, senderAltId = '', senderName, text, parsed, contextInfo, quote }) {
+  async dispatchIntent({ intent, msg, chatId, isGroup, senderId, senderAltId = '', senderName, text, parsed, contextInfo, quote, threadId = null }) {
     void parsed;
     void contextInfo;
     const chatType = isGroup ? 'group' : 'dm';
     const quoteArg = isGroup ? quote || msg : null;
+    if (isGroup) this.noteProactiveReply(chatId, { userId: senderId, text, threadId });
 
     if (intent.command && intent.command.name) {
       await this.handleCommand({
@@ -1115,6 +1604,20 @@ class InseBot {
           text,
           cls: intent,
           topicCheck: security.classifyTopic(text),
+          quote: quoteArg
+        });
+        return;
+      case 'help':
+        await this.recordAndSend({
+          chatId,
+          chatType,
+          userId: senderId,
+          userName: senderName,
+          message: text,
+          response:
+            'Cuéntame tu consulta eléctrica o lo que necesitas del grupo y te oriento (por ejemplo: «¿qué diferencial uso en un enchufe?», «necesito un electricista en Valparaíso» o «quiero registrarme como proveedor»).',
+          topic: 'help',
+          category: 'general',
           quote: quoteArg
         });
         return;
@@ -1401,6 +1904,21 @@ class InseBot {
     }
     const knowledge = [...knowledgeMap.values()].slice(0, 8);
 
+    // Contexto puntual del hilo relacionado (varias conversaciones a la vez en grupo)
+    let threadContext = [];
+    if (isGroup) {
+      try {
+        threadContext = this.contextTracker.contextFor(chatId, {
+          text,
+          userId: senderId,
+          limit: 5,
+          excludeText: text
+        });
+      } catch (_) {
+        threadContext = [];
+      }
+    }
+
     let answer;
     try {
       answer = await gemini.askTechnical({
@@ -1410,7 +1928,8 @@ class InseBot {
           region: region || profile?.region || null,
           specialty: profile?.specialty || null,
           isGroup
-        }
+        },
+        threadContext
       });
     } catch (err) {
       this.logger.error({ err: err?.message }, 'Error consultando el motor de inteligencia');

@@ -515,6 +515,58 @@ function detectWelcomeContribution(text) {
 }
 
 // ---------------------------------------------------------------------------
+// Señales implícitas de los usuarios (insistencia y rechazo)
+// ---------------------------------------------------------------------------
+
+const ESCALATION_PATTERNS = [
+  {
+    reason: 'nadie_responde',
+    re: /\b(nadie(\s+me)?\s+(responde|contesta|ayuda|pesca|sabe|contesta)|no\s+me\s+(responde|contesta|pesca)\s+nadie)\b/
+  },
+  {
+    reason: 'insiste',
+    re: /\b(sigo\s+esperando|insisto|reitero|otra\s+vez\s+lo\s+pregunto|vuelvo\s+a\s+preguntar|sigo\s+sin\s+respuesta)\b/
+  },
+  {
+    reason: 'llamado',
+    re: /^\s*(hola\s*\?+|hola\s+hola\s*\??|hay\s+alguien\s*\??|alguien\s*\??|se\s+escucha\s*\??)\s*$/
+  },
+  {
+    reason: 'pide_ayuda',
+    re: /\b(me\s+(pueden|puede|podrian|podrias|puedes)\s+ayudar|necesito\s+(una\s+)?ayuda|ayuda\s+por\s+favor|por\s+favor\s+ayuda|alguien\s+que\s+me\s+(ayude|responda|oriente|guie))\b/
+  }
+];
+
+/**
+ * Detecta si el mensaje es una señal implícita de que el usuario necesita
+ * respuesta (insiste, repite, reclama que "nadie responde" o pide ayuda).
+ * @returns {{detected: boolean, reason: string|null}}
+ */
+function detectEscalation(text) {
+  if (typeof text !== 'string') return { detected: false, reason: null };
+  const norm = normalizeText(text.trim());
+  if (!norm) return { detected: false, reason: null };
+  for (const p of ESCALATION_PATTERNS) {
+    if (p.re.test(norm)) return { detected: true, reason: p.reason };
+  }
+  return { detected: false, reason: null };
+}
+
+const REJECTION_RE =
+  /\b(no\s+te\s+(pregunt|pregunte|hable|hablo)|nadie\s+te\s+(pregunt|pregunto|hablo|habla)|no\s+era\s+(para\s+ti|contigo|con\s+vos)|no\s+te\s+metas|no\s+me\s+(contestes|respondas)|no\s+quiero\s+que\s+(respondas|contestes|hables)|callate|deja\s+de\s+(responder|escribir|molestar)|te\s+equivocaste\s+de\s+(chat|conversacion|tema)|no\s+va\s+dirigido\s+a\s+ti)\b/;
+
+/**
+ * Detecta si los usuarios le hacen saber al bot que no le correspondía
+ * responder ("no te pregunté", "no era para ti", "cállate").
+ */
+function detectRejection(text) {
+  if (typeof text !== 'string') return { detected: false };
+  const norm = normalizeText(text.trim());
+  if (!norm) return { detected: false };
+  return { detected: REJECTION_RE.test(norm) };
+}
+
+// ---------------------------------------------------------------------------
 // Utilidades de seguridad para el bot
 // ---------------------------------------------------------------------------
 
@@ -709,6 +761,8 @@ module.exports = {
   detectProviderOffer,
   detectHelpfulContribution,
   detectWelcomeContribution,
+  detectEscalation,
+  detectRejection,
 
   // Salida
   filterOutput,

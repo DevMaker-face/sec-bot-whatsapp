@@ -26,6 +26,23 @@ grupos, hace matchmaking comercial y mantiene un directorio de proveedores verif
   conversaciones entre miembros, aplica cooldown por usuario y límite de respuestas por chat
   (`INTENT_*`), y sigue la conversación de quien acaba de recibir respuesta. Los comandos
   `!...` siguen disponibles como atajo opcional.
+- **Espera y aprendizaje por intención**: en grupos, antes de contestar una consulta abierta
+  espera un tiempo configurable (`INTENT_WAIT_HUMAN_MS`, 45 s por defecto) para que
+  respondan los humanos: si alguien del grupo contesta, el bot se queda callado y aprende a
+  esperar (`wait_for_human`); si el autor insiste/repite o reclama que nadie responde, o
+  nadie contesta al vencer la espera, responde y aprende que ese patrón requiere respuesta
+  (`must_respond`); si le dicen que no correspondía intervenir ("no te pregunté", "era para
+  ti"), guarda silencio y aprende a abstenerse en ese tema (`suppress`). Las señales se
+  acumulan en SQLite (tabla `intent_learning`) y ajustan la confianza del enrutador en
+  sesiones futuras (`INTENT_LEARNING=1` para activarlo, `0` lo desactiva).
+- **Contextos múltiples y cierre de temas**: en grupos el bot separa los mensajes en hilos
+  de tema por palabras clave (`context.js`) aunque las conversaciones estén intercaladas y
+  sin orden; responde solo con el contexto puntual del hilo relacionado, corta la
+  continuidad cuando alguien cambia de tema y cierra un hilo por inactividad
+  (`INTENT_THREAD_IDLE_MS`) o por desinterés (un solo participante sin eco de otros,
+  `INTENT_THREAD_NO_INTEREST_MS`); si el tema reaparece, se reactiva como hilo nuevo. Al
+  responder actúa como encauzador: precisa el dato concreto, rectifica con amabilidad si
+  la premisa es errónea y no repite lo que ya dijeron otros.
 - **Respuesta técnica (RAG)**: motor de inteligencia (default `gemini-3.6-flash`, con
   modelo de respaldo ante 404), base de conocimiento local, abstención explícita
   (`No especificado en la normativa actual.`) y blindaje anti prompt-injection con

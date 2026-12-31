@@ -1,7 +1,7 @@
-{
+﻿{
   "name": "sec-bot-whatsapp",
-  "version": "1.2.0",
-  "description": "Asistente inteligente y autónomo para Instaladores SEC Chile (INSE AI)",
+  "version": "1.3.0",
+  "description": "Asistente inteligente y autÃ³nomo para Instaladores SEC Chile (INSE AI)",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",

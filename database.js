@@ -234,6 +234,19 @@ CREATE TABLE IF NOT EXISTS bot_messages (
   created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_bot_messages_interaction ON bot_messages(interaction_id);
+
+CREATE TABLE IF NOT EXISTS intent_learning (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL DEFAULT 'global',
+  pattern TEXT NOT NULL,
+  signal TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 0,
+  hits INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(scope, pattern, signal)
+);
+CREATE INDEX IF NOT EXISTS idx_intent_learning_scope ON intent_learning(scope);
 `;
 
 // ---------------------------------------------------------------------------
@@ -687,6 +700,56 @@ class Database {
     return this.setPending(userId, null);
   }
 
+  // ------------------------- Aprendizaje de intención -------------------------
+
+  /**
+   * Acumula una señal implícita de los usuarios para un patrón de mensaje.
+   * Señales: must_respond (el usuario insistió o repitió: quería respuesta),
+   * wait_for_human (un humano respondió antes: conviene esperar),
+   * suppress (rechazó una respuesta no solicitada del bot).
+   */
+  async bumpIntentSignal({ scope = 'global', pattern, signal, delta = 1 }) {
+    this._assertReady();
+    const cleanPattern = normalizeLower(String(pattern || '')).trim().slice(0, 120);
+    if (!cleanPattern || !signal) return null;
+    const d = Number(delta) || 1;
+    await this._run(
+      `INSERT INTO intent_learning (scope, pattern, signal, weight, hits)
+       VALUES (?, ?, ?, ?, 1)
+       ON CONFLICT(scope, pattern, signal) DO UPDATE SET
+         weight = weight + excluded.weight,
+         hits = hits + 1,
+         updated_at = CURRENT_TIMESTAMP`,
+      [scope, cleanPattern, signal, d]
+    );
+    return this._get(
+      'SELECT * FROM intent_learning WHERE scope = ? AND pattern = ? AND signal = ?',
+      [scope, cleanPattern, signal]
+    );
+  }
+
+  async listIntentSignals({ scope = 'global', limit = 200 } = {}) {
+    this._assertReady();
+    return this._all(
+      'SELECT * FROM intent_learning WHERE scope = ? ORDER BY ABS(weight) DESC, updated_at DESC LIMIT ?',
+      [scope, Math.max(1, Math.min(1000, Number(limit) || 200))]
+    );
+  }
+
+  async getIntentSignal({ scope = 'global', pattern, signal }) {
+    this._assertReady();
+    return this._get('SELECT * FROM intent_learning WHERE scope = ? AND pattern = ? AND signal = ?', [
+      scope,
+      normalizeLower(String(pattern || '')).trim(),
+      signal
+    ]);
+  }
+
+  async clearIntentSignals({ scope = 'global' } = {}) {
+    this._assertReady();
+    await this._run('DELETE FROM intent_learning WHERE scope = ?', [scope]);
+  }
+
   // ------------------------- Estadísticas -------------------------
 
   async getStats() {
@@ -697,12 +760,14 @@ class Database {
     const validated = await one('SELECT COUNT(*) AS c FROM learned_knowledge WHERE validated = 1');
     const providers = await one('SELECT COUNT(*) AS c FROM verified_providers');
     const users = await one('SELECT COUNT(*) AS c FROM user_reputation');
+    const intentSignals = await one('SELECT COUNT(*) AS c FROM intent_learning');
     return {
       interactions: interactions.c || 0,
       knowledge: knowledge.c || 0,
       validatedKnowledge: validated.c || 0,
       providers: providers.c || 0,
-      users: users.c || 0
+      users: users.c || 0,
+      intentSignals: intentSignals.c || 0
     };
   }
 }

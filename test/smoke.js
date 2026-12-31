@@ -16,6 +16,7 @@ delete process.env.GOOGLE_API_KEY;
 delete process.env.GEMINI_MODEL;
 
 const security = require('../security');
+const context = require('../context');
 const { Database } = require('../database');
 const gemini = require('../gemini');
 const { InseBot, loadConfig, helpText, normalizeJid, unwrapContent, extractContent } = require('../index');
@@ -746,7 +747,14 @@ async function main() {
       researchTimeoutMs: 60000,
       bubbleMaxLen: 650,
       maxBubbles: 4,
-      intent: { minConfidence: 0.75, perUserCooldownMs: 0, maxPerChat: 50, windowMs: 60000, continuationMs: 120000 }
+      intent: {
+        minConfidence: 0.75,
+        perUserCooldownMs: 0,
+        maxPerChat: 50,
+        windowMs: 60000,
+        continuationMs: 120000,
+        waitForHumanMs: 0
+      }
     });
 
   const iSock = new FakeSock();
@@ -827,7 +835,7 @@ async function main() {
 
   await test('anti-flood: cooldown por usuario y máximo de respuestas por chat', async () => {
     const floodConfig = intentConfig();
-    floodConfig.intent = { minConfidence: 0.75, perUserCooldownMs: 60000, maxPerChat: 50, windowMs: 60000, continuationMs: 120000 };
+    floodConfig.intent = { minConfidence: 0.75, perUserCooldownMs: 60000, maxPerChat: 50, windowMs: 60000, continuationMs: 120000, waitForHumanMs: 0 };
     const fSock = new FakeSock();
     const fBot = new InseBot({ db, config: floodConfig, logger: pino({ level: 'silent' }) });
     fBot.sock = fSock;
@@ -840,7 +848,7 @@ async function main() {
     assert.strictEqual(fSock.sent.length, afterFirst, 'Se ignoró el cooldown por usuario');
 
     const chatConfig = intentConfig();
-    chatConfig.intent = { minConfidence: 0.75, perUserCooldownMs: 0, maxPerChat: 1, windowMs: 60000, continuationMs: 0 };
+    chatConfig.intent = { minConfidence: 0.75, perUserCooldownMs: 0, maxPerChat: 1, windowMs: 60000, continuationMs: 0, waitForHumanMs: 0 };
     const cSock = new FakeSock();
     const cBot = new InseBot({ db, config: chatConfig, logger: pino({ level: 'silent' }) });
     cBot.sock = cSock;
@@ -865,6 +873,217 @@ async function main() {
     await dmBot.handleIncoming(dmMsg(USER_A, '¿Qué puedes hacer?'));
     dm = dmSock.sent.slice(before).map((s) => s.content.text || '').join('\n');
     assert.ok(dm.includes('No necesitas comandos'), 'No mostró la ayuda en DM: ' + dm);
+  });
+
+  // -------------------------------------------------------------------------
+  section('Aprendizaje por intención, espera a humanos y contextos múltiples');
+  // -------------------------------------------------------------------------
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const waitConfig = (waitForHumanMs) =>
+    loadConfig({
+      adminNumbers: ['56999999999'],
+      ownerNumbers: ['56999999999'],
+      typing: { enabled: false, minMs: 0, perCharMs: 0, maxMs: 0, bubbleMaxMs: 0 },
+      pacing: { enabled: false, chatGapMs: 0, jitterMs: 0, globalGapMs: 0 },
+      researchTimeoutMs: 60000,
+      bubbleMaxLen: 650,
+      maxBubbles: 4,
+      intent: {
+        minConfidence: 0.75,
+        perUserCooldownMs: 0,
+        maxPerChat: 50,
+        windowMs: 60000,
+        continuationMs: 120000,
+        waitForHumanMs
+      }
+    });
+
+  await test('señales implícitas: escalación (insiste / nadie responde) y rechazo', () => {
+    assert.strictEqual(security.detectEscalation('¿Alguien me puede ayudar con un tablero?').detected, true);
+    assert.strictEqual(security.detectEscalation('Nadie me responde, ¿qué diferencial uso?').detected, true);
+    assert.strictEqual(security.detectEscalation('Sigo esperando una respuesta').detected, true);
+    assert.strictEqual(security.detectEscalation('¿Qué diferencial uso en un enchufe?').detected, false);
+
+    assert.strictEqual(security.detectRejection('No te pregunté, no era para ti').detected, true);
+    assert.strictEqual(security.detectRejection('Nadie te habló').detected, true);
+    assert.strictEqual(security.detectRejection('¿Qué diferencial uso?').detected, false);
+
+    // El ruego/insistencia sobre tema del rubro es consulta técnica atendible
+    const esc = gemini.heuristicIntent({
+      text: 'Nadie me responde, ¿qué diferencial debo usar en un circuito de enchufes?',
+      chatType: 'group'
+    });
+    assert.strictEqual(esc.intent, 'technical_question');
+    assert.strictEqual(esc.should_respond, true);
+    assert.strictEqual(esc.escalation, 'nadie_responde');
+  });
+
+  await test('ContextTracker: varios contextos en el mismo grupo, cambio de tema y cierre por inactividad/desinterés', () => {
+    const tracker = new context.ContextTracker({ idleMs: 1000, noInterestMs: 400, maxMessages: 10 });
+    const chat = 'chat-ctx@g.us';
+
+    // Hilo A: enchufes (dos participantes)
+    const a1 = tracker.observe(chat, { userId: USER_A, name: 'A', text: '¿Qué diferencial debo usar en un circuito de enchufes?', ts: 1000 });
+    assert.ok(a1.thread && a1.isNew);
+    const a2 = tracker.observe(chat, { userId: USER_B, name: 'B', text: 'Para enchufes usa diferencial de 30 mA en el circuito', ts: 1100 });
+    assert.strictEqual(a2.thread.id, a1.thread.id);
+    assert.strictEqual(a2.shifted, false);
+
+    // Hilo B intercalado: paneles solares
+    const b1 = tracker.observe(chat, { userId: USER_A, name: 'A', text: '¿Qué normativa aplica a paneles solares fotovoltaicos?', ts: 1200 });
+    assert.ok(b1.thread && b1.isNew, 'Debió abrir un hilo nuevo para otro tema');
+    assert.notStrictEqual(b1.thread.id, a1.thread.id);
+    assert.strictEqual(b1.shifted, true, 'Debió detectar el cambio de tema');
+
+    // Vuelve al hilo A: se reencuentra con su contexto puntual
+    const a3 = tracker.observe(chat, { userId: USER_B, name: 'B', text: '¿Y el diferencial del circuito de enchufes lleva puesta a tierra?', ts: 1300 });
+    assert.strictEqual(a3.thread.id, a1.thread.id);
+    const ctxA = tracker.contextFor(chat, { text: '¿Y el diferencial del circuito de enchufes lleva puesta a tierra?', userId: USER_B, excludeText: '¿Y el diferencial del circuito de enchufes lleva puesta a tierra?' });
+    assert.ok(ctxA.some((m) => m.text.includes('enchufes')));
+    assert.ok(!ctxA.some((m) => m.text.includes('fotovoltaicos')), 'El contexto puntual mezcló otro hilo');
+
+    // Cierre por desinterés: hilo de un solo participante sin eco de otros
+    const solo = tracker.observe(chat, { userId: USER_C, name: 'C', text: 'Consulta sobre transformadores monofásicos', ts: 2000 });
+    tracker.pruneChat(chat, 2500);
+    assert.strictEqual(tracker.isThreadActive(chat, solo.thread.id), false);
+    assert.strictEqual(tracker.getThread(chat, solo.thread.id).closeReason, 'no_interest');
+
+    // Cierre por inactividad del hilo A
+    tracker.pruneChat(chat, 2500);
+    assert.strictEqual(tracker.isThreadActive(chat, a1.thread.id), false);
+    assert.strictEqual(tracker.getThread(chat, a1.thread.id).closeReason, 'idle');
+
+    // Un mensaje posterior sobre el tema cerrado abre un hilo nuevo (reactivación)
+    const a4 = tracker.observe(chat, { userId: USER_B, name: 'B', text: 'Retomo el diferencial del circuito de enchufes', ts: 3000 });
+    assert.ok(a4.thread && a4.isNew);
+    assert.notStrictEqual(a4.thread.id, a1.thread.id);
+  });
+
+  await test('aprendizaje persistido: señales implícitas en SQLite', async () => {
+    await db.clearIntentSignals({ scope: 'global' });
+    await db.bumpIntentSignal({ scope: 'global', pattern: 'patron prueba', signal: 'must_respond' });
+    await db.bumpIntentSignal({ scope: 'global', pattern: 'patron prueba', signal: 'must_respond' });
+    const row = await db.getIntentSignal({ scope: 'global', pattern: 'patron prueba', signal: 'must_respond' });
+    assert.strictEqual(Number(row.hits), 2);
+    assert.strictEqual(Number(row.weight), 2);
+    await db.bumpIntentSignal({ scope: 'global', pattern: 'patron prueba', signal: 'suppress', delta: 1 });
+    const list = await db.listIntentSignals({ scope: 'global' });
+    assert.ok(list.some((r) => r.signal === 'suppress'));
+    const stats = await db.getStats();
+    assert.ok(stats.intentSignals >= 2);
+    await db.clearIntentSignals({ scope: 'global' });
+  });
+
+  await test('espera a humanos: no responde de inmediato y responde si nadie contesta', async () => {
+    const wSock = new FakeSock();
+    const wBot = new InseBot({ db, config: waitConfig(60), logger: pino({ level: 'silent' }) });
+    wBot.sock = wSock;
+    wBot.refreshBotJids();
+
+    await wBot.handleIncoming(groupMsg(USER_C, '¿Qué sección de conductor uso en un tablero eléctrico?'));
+    assert.strictEqual(textsSentTo(wSock, GROUP_JID).length, 0, 'No debía responder antes de esperar respuesta humana');
+    const pending = wBot.pendingIntents.get(GROUP_JID);
+    assert.ok(pending && pending.size === 1, 'La consulta debía quedar en espera');
+
+    await sleep(140);
+    const texts = textsSentTo(wSock, GROUP_JID).join('\n');
+    assert.ok(texts.length > 0, 'Debió responder al vencer la espera sin respuesta humana');
+  });
+
+  await test('si un humano responde, el bot se queda callado y aprende a esperar', async () => {
+    await db.clearIntentSignals({ scope: 'global' });
+    const hSock = new FakeSock();
+    const hBot = new InseBot({ db, config: waitConfig(120), logger: pino({ level: 'silent' }) });
+    hBot.sock = hSock;
+    hBot.refreshBotJids();
+
+    await hBot.handleIncoming(groupMsg(USER_C, '¿Qué diferencial debo usar en un circuito de enchufes?'));
+    assert.strictEqual(textsSentTo(hSock, GROUP_JID).length, 0);
+    // Un humano del grupo responde la consulta
+    await hBot.handleIncoming(groupMsg(USER_A, 'Para ese circuito usa diferencial de 30 mA según el RIC.'));
+    const pending = hBot.pendingIntents.get(GROUP_JID);
+    assert.ok(!pending || pending.size === 0, 'La consulta en espera debía cancelarse');
+
+    await sleep(200);
+    assert.strictEqual(textsSentTo(hSock, GROUP_JID).length, 0, 'No debía intervenir después de que respondió un humano');
+    const signals = await db.listIntentSignals({ scope: 'global' });
+    assert.ok(signals.some((r) => r.signal === 'wait_for_human' && r.pattern.includes('diferencial')), 'No aprendió a esperar respuesta humana');
+    await db.clearIntentSignals({ scope: 'global' });
+  });
+
+  await test('si el autor insiste o repite, responde de inmediato y aprende must_respond', async () => {
+    await db.clearIntentSignals({ scope: 'global' });
+    const eSock = new FakeSock();
+    const eBot = new InseBot({ db, config: waitConfig(5000), logger: pino({ level: 'silent' }) });
+    eBot.sock = eSock;
+    eBot.refreshBotJids();
+
+    await eBot.handleIncoming(groupMsg(USER_C, '¿Qué protección diferencial uso en una cocina monofásica?'));
+    assert.strictEqual(textsSentTo(eSock, GROUP_JID).length, 0, 'Debía esperar respuesta humana');
+    // El mismo autor reclama que nadie responde
+    await eBot.handleIncoming(groupMsg(USER_C, 'Nadie me responde, sigo esperando la respuesta'));
+    const texts = textsSentTo(eSock, GROUP_JID).join('\n');
+    assert.ok(texts.includes('no está disponible'), 'Debió responder al insistir el autor: ' + texts);
+    const pending = eBot.pendingIntents.get(GROUP_JID);
+    assert.ok(!pending || pending.size === 0, 'La espera debía resolverse');
+    const signals = await db.listIntentSignals({ scope: 'global' });
+    assert.ok(signals.some((r) => r.signal === 'must_respond'), 'No aprendió que debe responder');
+    await db.clearIntentSignals({ scope: 'global' });
+  });
+
+  await test('rechazo del usuario: aprende a no intervenir en ese tema y se queda callado', async () => {
+    await db.clearIntentSignals({ scope: 'global' });
+    const rSock = new FakeSock();
+    const rBot = new InseBot({ db, config: waitConfig(0), logger: pino({ level: 'silent' }) });
+    rBot.sock = rSock;
+    rBot.refreshBotJids();
+
+    const question = '¿Qué calibre de disyuntor corresponde a una cocina monofásica?';
+    await rBot.handleIncoming(groupMsg(USER_C, question));
+    assert.ok(textsSentTo(rSock, GROUP_JID).length > 0, 'Debía responder la consulta técnica');
+
+    // El usuario aclara que no le preguntaba al bot
+    const beforeReject = rSock.sent.length;
+    await rBot.handleIncoming(groupMsg(USER_C, 'No te pregunté, no era para ti'));
+    assert.strictEqual(rSock.sent.length, beforeReject, 'No debía responder al rechazo');
+
+    let signals = await db.listIntentSignals({ scope: 'global' });
+    assert.ok(signals.some((r) => r.signal === 'suppress'), 'No aprendió el rechazo');
+
+    // Ante la misma consulta, la confianza ajustada queda bajo el umbral y no interviene
+    await rBot.handleIncoming(groupMsg(USER_C, question));
+    assert.strictEqual(rSock.sent.length, beforeReject, 'Debió abstenerse en el tema rechazado');
+
+    // La memoria de aprendizaje persiste entre reinicios (nueva instancia del bot)
+    const rSock2 = new FakeSock();
+    const rBot2 = new InseBot({ db, config: waitConfig(0), logger: pino({ level: 'silent' }) });
+    rBot2.sock = rSock2;
+    rBot2.refreshBotJids();
+    await rBot2.handleIncoming(groupMsg(USER_C, question));
+    assert.strictEqual(textsSentTo(rSock2, GROUP_JID).length, 0, 'La señal aprendida debía persistir entre sesiones');
+    signals = await db.listIntentSignals({ scope: 'global' });
+    assert.ok(signals.some((r) => r.signal === 'suppress'));
+    await db.clearIntentSignals({ scope: 'global' });
+  });
+
+  await test('continuidad conversacional se corta al cambiar de tema o de hilo', () => {
+    const cBot = new InseBot({ db, config: waitConfig(0), logger: pino({ level: 'silent' }) });
+    cBot.lastBotPrompt.set(GROUP_JID, {
+      userId: USER_A,
+      ts: Date.now(),
+      text: '¿Qué diferencial debo usar en un circuito de enchufes?',
+      threadId: 'th-1'
+    });
+    assert.strictEqual(cBot.isIntentContinuation(GROUP_JID, USER_A, 'th-1', '¿y el cable?'), true);
+    assert.strictEqual(cBot.isIntentContinuation(GROUP_JID, USER_A, 'th-2', '¿y el cable?'), false, 'Otro hilo no es continuación');
+    assert.strictEqual(
+      cBot.isIntentContinuation(GROUP_JID, USER_A, null, '¿Qué normativa aplica a paneles solares fotovoltaicos?'),
+      false,
+      'Un tema distinto no debe arrastrar la conversación anterior'
+    );
+    assert.strictEqual(cBot.isIntentContinuation(GROUP_JID, USER_B, 'th-1', '¿y el cable?'), false, 'Otro usuario no es continuación');
   });
 
   // -------------------------------------------------------------------------
