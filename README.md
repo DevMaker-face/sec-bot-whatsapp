@@ -18,6 +18,14 @@ grupos, hace matchmaking comercial y mantiene un directorio de proveedores verif
   entrevista breve (nombre, certificación SEC, región, especialidad).
 - **UX humana**: marca leído, presencia `composing`, retrasos dinámicos y respuestas
   divididas en burbujas.
+- **Interacción por intención (sin comandos)**: en grupos no hace falta etiquetar al bot ni
+  escribir comandos; un enrutador de intención (heurística local + clasificador IA en JSON
+  con `thinking_level: MINIMAL`, `GROUP_REPLY_MODE=intent`) decide si el mensaje pide algo
+  al asistente (consulta técnica, proveedor, ofrecer servicios, perfil, voltios, ranking,
+  registrar proveedor) y responde. Ignora charla casual, temas ajenos al rubro y
+  conversaciones entre miembros, aplica cooldown por usuario y límite de respuestas por chat
+  (`INTENT_*`), y sigue la conversación de quien acaba de recibir respuesta. Los comandos
+  `!...` siguen disponibles como atajo opcional.
 - **Respuesta técnica (RAG)**: motor de inteligencia (default `gemini-3.6-flash`, con
   modelo de respaldo ante 404), base de conocimiento local, abstención explícita
   (`No especificado en la normativa actual.`) y blindaje anti prompt-injection con
@@ -61,11 +69,30 @@ WhatsApp del número del bot (*Dispositivos vinculados → Vincular un dispositi
 La sesión queda guardada en `sessions/`; en arranques siguientes no pide QR.
 Si la sesión vence o se cierra (logout), borra `sessions/` y vuelve a iniciar.
 
-## Comandos en WhatsApp
+## Interacción por intención (sin comandos)
+
+Escríbele al bot como le escribirías a un colega; infiere la intención del mensaje:
+
+- «¿Qué diferencial debo usar en un circuito de enchufes?» → respuesta técnica (RAG RIC).
+- «Necesito un electricista en Valparaíso» → recomienda un proveedor verificado (contacto por DM).
+- «Ofrezco servicios de instalación de tableros» → lo guía por DM para registrarse como proveedor.
+- «Muéstrame los proveedores de energía solar en Biobío» → lista verificados (por DM en grupos).
+- «¿Cuántos voltios tengo?», «Muéstrame mi perfil», «¿Quiénes lideran el ranking?».
+- «Quiero registrarme como proveedor» → inicia el registro guiado por DM.
+
+En grupos (`GROUP_REPLY_MODE=intent` por defecto) responde solo cuando detecta una intención
+que necesita al asistente; ignora saludos, charla, temas ajenos y conversación entre
+miembros, con anti-flood (`INTENT_USER_COOLDOWN_MS`, `INTENT_MAX_PER_CHAT`, `INTENT_WINDOW_MS`)
+y umbral de confianza (`INTENT_MIN_CONFIDENCE`). También funcionan la mención (`@INSE AI`),
+responder a un mensaje del bot y los comandos clásicos (`GROUP_REPLY_MODE=mention` los exige).
+Por DM siempre responde. Si `GEMINI_API_KEY` no está configurada, se usa el clasificador
+heurístico local.
+
+## Comandos opcionales
 
 | Comando | Descripción |
 | --- | --- |
-| `!menu` / `!ayuda` | Lista de comandos y ayuda. |
+| `!menu` / `!ayuda` | Lista de ayuda. |
 | `!perfil` | Tu perfil profesional y reputación. |
 | `!voltios` / `!reputacion` | Tus Voltios, rango y puntaje de autoridad. |
 | `!rank` | Ranking de especialistas de la comunidad. |
@@ -82,8 +109,8 @@ Si la sesión vence o se cierra (logout), borra `sessions/` y vuelve a iniciar.
 | --- | --- |
 | `index.js` | Orquestador Baileys: listeners, moderación, onboarding, flujos, comandos, investigación. |
 | `database.js` | Capa SQLite (backend `sqlite3` o `node:sqlite`): interacciones, conocimiento, proveedores, reputación, perfiles. |
-| `gemini.js` | Motor de inteligencia: RAG técnico, clasificación, matchmaking, investigación web, automejora. |
-| `security.js` | Prompt inmutable, anti-injection, control temático, moderación de enlaces, redacción de secretos. |
+| `gemini.js` | Motor de inteligencia: RAG técnico, enrutador de intención, clasificación, matchmaking, investigación web, automejora. |
+| `security.js` | Prompt inmutable, anti-injection, control temático, intención en lenguaje natural, moderación de enlaces, redacción de secretos. |
 | `test/smoke.js` | Pruebas de humo sin red ni WhatsApp (seguridad, base de datos, IA simulada, orquestador). |
 
 ## Pruebas

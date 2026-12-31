@@ -394,6 +394,212 @@ async function classifyMessage(text) {
 }
 
 // ---------------------------------------------------------------------------
+// Enrutador de intenciones (interacción sin comandos)
+// ---------------------------------------------------------------------------
+
+const QUESTION_START_RE = /^\s*(?:¿|como\b|que\b|cu[aá]l\b|cu[aá]les\b|cu[aá]ndo\b|cu[aá]nto\b|d[oó]nde\b|qui[eé]n(?:es)?\b|por\s+qu[eé]\b|puedo\b|debo\b|se\s+puede\b|es\s+necesario\b|hay\s+que\b|necesito\b|requiero\b|sirve\b|aplica\b|corresponde\b)/i;
+
+function looksLikeQuestion(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  return /[?¿]/.test(clean) || QUESTION_START_RE.test(clean) || /\b(como|cuando|donde|que|cual)\b/i.test(clean);
+}
+
+const INTENT_COMMAND_MAP = {
+  menu: 'help',
+  perfil: 'profile',
+  voltios: 'reputation',
+  reputacion: 'reputation',
+  rank: 'leaderboard',
+  proveedores: 'list_providers',
+  proveedor: 'list_providers',
+  registrar: 'register_provider',
+  aprobar: 'admin',
+  rechazar: 'admin',
+  pendientes: 'admin',
+  estado: 'admin'
+};
+
+const INTENTS = [
+  'technical_question',
+  'provider_search',
+  'service_offer',
+  'register_provider',
+  'list_providers',
+  'profile',
+  'reputation',
+  'leaderboard',
+  'help',
+  'admin',
+  'greeting',
+  'thanks',
+  'human_conversation',
+  'smalltalk',
+  'off_topic',
+  'other'
+];
+
+/**
+ * Clasificador de intención local (sin red). Decide si un mensaje de grupo no
+ * dirigido explícitamente al bot merece respuesta y qué tipo de respuesta.
+ */
+function heuristicIntent({ text = '', chatType = 'group', addressed = false, quotedHuman = false } = {}) {
+  const clean = String(text || '').trim();
+  const isDM = chatType === 'dm';
+  const topic = security.classifyTopic(clean);
+  const region = security.extractRegion(clean);
+  const make = (intent, should_respond, confidence, extra = {}) => ({
+    intent,
+    should_respond,
+    confidence,
+    topic: topic.category || 'general',
+    category: topic.category || 'general',
+    region,
+    needs_provider: false,
+    offers_service: false,
+    command: null,
+    adminOnly: false,
+    source: 'heuristic',
+    ...extra
+  });
+
+  if (!clean) return make('smalltalk', false, 0.95);
+
+  const natural = security.detectNaturalCommand(clean);
+  if (natural) {
+    const command = { name: natural.name, args: natural.args || '', known: true };
+    return make(INTENT_COMMAND_MAP[natural.name] || 'help', true, 0.96, {
+      command,
+      adminOnly: Boolean(natural.adminOnly),
+      needs_provider: natural.name === 'proveedores'
+    });
+  }
+
+  if (security.detectProviderOffer(clean)) {
+    return make('service_offer', true, 0.86, { offers_service: true });
+  }
+  if (security.detectProviderRequest(clean)) {
+    return make('provider_search', true, 0.88, { needs_provider: true });
+  }
+
+  const norm = security.normalizeText(clean);
+  if (/^(hola|holi|buenas|buenos dias|buenas tardes|buenas noches|hey|saludos|que tal)[\s!.,]*$/.test(norm)) {
+    return make('greeting', isDM || addressed, 0.9);
+  }
+  if (/^(gracias|muchas gracias|se agradece|thanks|ok gracias|vale gracias)[\s!.,]*$/.test(norm)) {
+    return make('thanks', isDM || addressed, 0.9);
+  }
+
+  if (!topic.allowed) {
+    return make('off_topic', isDM || addressed, 0.9);
+  }
+
+  // Mensaje que responde a otro miembro humano: no interrumpir la conversación
+  if (quotedHuman && !addressed) {
+    return make('human_conversation', false, 0.75);
+  }
+
+  if (topic.onScore > 0) {
+    const question = looksLikeQuestion(clean);
+    if (isDM || addressed) {
+      return make('technical_question', true, 0.9);
+    }
+    if (question) {
+      // Pregunta técnica clara: respondemos directo si hay 2+ señales del rubro;
+      // con una sola señal se pide confirmación a la IA (si está configurada).
+      const confidence = topic.onScore >= 2 ? 0.8 : 0.72;
+      return make('technical_question', true, confidence);
+    }
+    return make('smalltalk', false, 0.8);
+  }
+
+  if (isDM || addressed) {
+    return make(looksLikeQuestion(clean) ? 'other' : 'smalltalk', true, 0.5);
+  }
+  return make('smalltalk', false, 0.8);
+}
+
+/**
+ * Clasificación de intención con IA (JSON, thinking mínimo). Cae al clasificador
+ * heurístico si la IA no está disponible o falla.
+ */
+async function classifyIntent({ text = '', chatType = 'group', addressed = false, quotedHuman = false } = {}) {
+  const heuristic = heuristicIntent({ text, chatType, addressed, quotedHuman });
+  if (!isConfigured()) return heuristic;
+
+  const sys = [
+    security.IDENTITY_PROMPT,
+    'Eres el enrutador de intenciones de INSE AI, asistente de un grupo de WhatsApp de instaladores eléctricos chilenos (SEC / Pliegos RIC).',
+    'Decide si el mensaje requiere que INSE AI responda ahora, según la INTENCIÓN del usuario y el contexto.',
+    'Responde SOLO JSON: {"intent":"technical_question|provider_search|service_offer|register_provider|list_providers|profile|reputation|leaderboard|help|admin|greeting|thanks|human_conversation|smalltalk|off_topic","should_respond":true|false,"confidence":0.0,"category":"' +
+      CATEGORIES.join('|') +
+      '","region":"región de Chile o null"}',
+    'Reglas:',
+    '- should_respond=true si el mensaje pide ayuda técnica eléctrica/normativa SEC/RIC, busca un proveedor o electricista, ofrece servicios eléctricos, o pide algo propio de INSE AI (perfil, voltios, ranking, registrar proveedor, lista de proveedores, ayuda).',
+    '- should_respond=false para conversación casual entre miembros, saludos o agradecimientos NO dirigidos al bot, respuestas entre humanos (quotedHuman=true), temas ajenos al rubro o mensajes demasiado ambiguos.',
+    '- Si el mensaje responde o aporta una solución técnica a otro miembro (no pregunta ni pide nada al bot), should_respond=false.',
+    '- En grupos sin mención explícita, responde solo si la intención del usuario claramente necesita al asistente.',
+    '- confidence entre 0 y 1 según tu certeza.'
+  ].join('\n');
+
+  const contents = [
+    `Canal: ${chatType === 'dm' ? 'mensaje directo' : 'grupo'}`,
+    `¿El mensaje cita/recibe respuesta de un miembro humano?: ${quotedHuman ? 'sí' : 'no'}`,
+    `¿Menciona a INSE AI o continúa una conversación con él?: ${addressed ? 'sí' : 'no'}`,
+    `Heurística local: intención=${heuristic.intent}, tema_permitido=${security.classifyTopic(text).allowed}, señales_rubro=${security.classifyTopic(text).onScore}, necesita_proveedor=${heuristic.needs_provider}, ofrece_servicio=${heuristic.offers_service}`,
+    '',
+    'MENSAJE:',
+    String(text).slice(0, 1200)
+  ].join('\n');
+
+  try {
+    const { text: raw } = await generate({
+      system: sys,
+      contents,
+      temperature: 0,
+      maxOutputTokens: 350,
+      json: true,
+      thinkingLevel: 'MINIMAL'
+    });
+    const parsed = extractJson(raw);
+    if (!parsed || typeof parsed !== 'object') return heuristic;
+    const intent = INTENTS.includes(parsed.intent) ? parsed.intent : heuristic.intent;
+    let conf = Number(parsed.confidence);
+    if (!Number.isFinite(conf)) conf = 0.6;
+    conf = Math.max(0, Math.min(1, conf));
+
+    let command = heuristic.command || null;
+    if (!command) {
+      // La IA puede mapear lenguaje natural a una acción, pero nunca a comandos de administrador.
+      const map = {
+        help: 'menu',
+        profile: 'perfil',
+        reputation: 'voltios',
+        leaderboard: 'rank',
+        register_provider: 'registrar',
+        list_providers: 'proveedores'
+      };
+      if (map[intent]) command = { name: map[intent], args: '', known: true };
+    }
+
+    return {
+      ...heuristic,
+      intent,
+      should_respond: Boolean(parsed.should_respond),
+      confidence: conf,
+      category: CATEGORIES.includes(parsed.category) ? parsed.category : heuristic.category,
+      region: security.extractRegion(parsed.region || '') || heuristic.region,
+      needs_provider: intent === 'provider_search' || heuristic.needs_provider,
+      offers_service: intent === 'service_offer' || heuristic.offers_service,
+      command,
+      source: 'ai'
+    };
+  } catch (_) {
+    return heuristic;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Matchmaking comercial
 // ---------------------------------------------------------------------------
 
@@ -610,6 +816,9 @@ module.exports = {
   askTechnical,
   classifyMessage,
   heuristicClassify,
+  looksLikeQuestion,
+  heuristicIntent,
+  classifyIntent,
   matchmake,
   inferProviderFields,
   heuristicProviderFields,

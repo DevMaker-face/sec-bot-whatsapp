@@ -225,6 +225,22 @@ async function main() {
     assert.ok(!/gemini|google|openai/i.test(security.SYSTEM_PROMPT));
   });
 
+  await test('detectNaturalCommand interpreta pedidos en lenguaje natural sin comando', () => {
+    assert.strictEqual(security.detectNaturalCommand('¿Cuántos voltios tengo?').name, 'voltios');
+    assert.strictEqual(security.detectNaturalCommand('Muéstrame mi perfil profesional').name, 'perfil');
+    assert.strictEqual(security.detectNaturalCommand('¿Qué puedes hacer?').name, 'menu');
+    assert.strictEqual(security.detectNaturalCommand('Quiero registrarme como proveedor').name, 'registrar');
+    const prov = security.detectNaturalCommand('Muéstrame los proveedores de energía solar en Biobío');
+    assert.strictEqual(prov.name, 'proveedores');
+    assert.ok(prov.args.includes('solar'));
+    const admin = security.detectNaturalCommand('Aprueba al proveedor 7 como Pro');
+    assert.strictEqual(admin.name, 'aprobar');
+    assert.strictEqual(admin.adminOnly, true);
+    assert.strictEqual(admin.args, '7');
+    assert.strictEqual(security.detectNaturalCommand('!menu'), null);
+    assert.strictEqual(security.detectNaturalCommand('¿Qué diferencial debo usar en un circuito de enchufes?'), null);
+  });
+
   // -------------------------------------------------------------------------
   section('Base de datos (database.js)');
   // -------------------------------------------------------------------------
@@ -413,6 +429,33 @@ async function main() {
     assert.strictEqual(cls3.topic, 'offtopic');
     const cls4 = gemini.heuristicClassify('¿Qué normativa aplica a un empalme monofásico?');
     assert.strictEqual(cls4.topic, 'technical');
+  });
+
+  await test('intención heurística: responde al rubro, ignora charla y conversación entre miembros', async () => {
+    const tech = gemini.heuristicIntent({ text: '¿Qué diferencial debo usar en un circuito de enchufes?', chatType: 'group' });
+    assert.strictEqual(tech.intent, 'technical_question');
+    assert.strictEqual(tech.should_respond, true);
+    assert.ok(tech.confidence >= 0.75);
+    const casual = gemini.heuristicIntent({ text: 'jajaja qué buen partido ayer', chatType: 'group' });
+    assert.strictEqual(casual.should_respond, false);
+    const off = gemini.heuristicIntent({ text: '¿Quién ganó el partido de fútbol de ayer?', chatType: 'group' });
+    assert.strictEqual(off.should_respond, false);
+    const betweenHumans = gemini.heuristicIntent({
+      text: 'Para ese circuito usa cable de 2,5 mm2 y diferencial de 30 mA según el RIC.',
+      chatType: 'group',
+      quotedHuman: true
+    });
+    assert.strictEqual(betweenHumans.should_respond, false);
+    const provider = gemini.heuristicIntent({ text: 'Necesito un electricista en Valparaíso', chatType: 'group' });
+    assert.strictEqual(provider.intent, 'provider_search');
+    assert.strictEqual(provider.region, 'Valparaíso');
+    const own = gemini.heuristicIntent({ text: '¿Cuántos voltios tengo?', chatType: 'group' });
+    assert.strictEqual(own.intent, 'reputation');
+    assert.strictEqual(own.command.name, 'voltios');
+    // Sin IA configurada, classifyIntent cae a la heurística
+    const fallback = await gemini.classifyIntent({ text: '¿Qué diferencial debo usar en un circuito de enchufes?', chatType: 'group' });
+    assert.strictEqual(fallback.source, 'heuristic');
+    assert.strictEqual(fallback.should_respond, true);
   });
 
   await test('extractJson parsea JSON limpio y con cercas', () => {
@@ -691,6 +734,140 @@ async function main() {
   });
 
   // -------------------------------------------------------------------------
+  section('Interacción por intención (sin comandos ni mención en grupos)');
+  // -------------------------------------------------------------------------
+
+  const intentConfig = () =>
+    loadConfig({
+      adminNumbers: ['56999999999'],
+      ownerNumbers: ['56999999999'],
+      typing: { enabled: false, minMs: 0, perCharMs: 0, maxMs: 0, bubbleMaxMs: 0 },
+      pacing: { enabled: false, chatGapMs: 0, jitterMs: 0, globalGapMs: 0 },
+      researchTimeoutMs: 60000,
+      bubbleMaxLen: 650,
+      maxBubbles: 4,
+      intent: { minConfidence: 0.75, perUserCooldownMs: 0, maxPerChat: 50, windowMs: 60000, continuationMs: 120000 }
+    });
+
+  const iSock = new FakeSock();
+  const iBot = new InseBot({ db, config: intentConfig(), logger: pino({ level: 'silent' }) });
+  iBot.sock = iSock;
+  iBot.refreshBotJids();
+  assert.strictEqual(iBot.config.groupReplyMode, 'intent');
+
+  await test('grupo sin mención: responde consulta técnica por intención', async () => {
+    iBot.lastBotPrompt.clear();
+    const before = iSock.sent.length;
+    await iBot.handleIncoming(groupMsg(USER_B, '¿Qué diferencial debo usar en un circuito de enchufes?'));
+    const texts = iSock.sent
+      .slice(before)
+      .filter((s) => s.jid === GROUP_JID)
+      .map((s) => s.content.text || '')
+      .join('\n');
+    assert.ok(texts.includes('no está disponible'), 'Sin respuesta por intención: ' + texts);
+  });
+
+  await test('grupo sin mención: responde datos propios y proveedores pedidos en lenguaje natural', async () => {
+    iBot.lastBotPrompt.clear();
+    let before = iSock.sent.length;
+    await iBot.handleIncoming(groupMsg(USER_A, '¿Cuántos voltios tengo?'));
+    let groupTexts = iSock.sent
+      .slice(before)
+      .filter((s) => s.jid === GROUP_JID)
+      .map((s) => s.content.text || '')
+      .join('\n');
+    assert.ok(groupTexts.includes('Voltios de Comunidad'), 'No respondió voltios: ' + groupTexts);
+
+    iBot.lastBotPrompt.clear();
+    before = iSock.sent.length;
+    await iBot.handleIncoming(groupMsg(USER_B, 'Necesito un electricista en Valparaíso'));
+    const fresh = iSock.sent.slice(before);
+    groupTexts = fresh.filter((s) => s.jid === GROUP_JID).map((s) => s.content.text || '').join('\n');
+    assert.ok(groupTexts.includes('privado'), 'No avisó por privado: ' + groupTexts);
+    assert.ok(!groupTexts.includes('ElectroAna SpA'), 'Se filtró el contacto en el grupo');
+    const dm = fresh.filter((s) => s.jid === USER_B).map((s) => s.content.text || '').join('\n');
+    assert.ok(dm.includes('ElectroAna SpA'), 'El contacto no llegó por DM: ' + dm);
+
+    iBot.lastBotPrompt.clear();
+    before = iSock.sent.length;
+    await iBot.handleIncoming(groupMsg(USER_A, 'Muéstrame los proveedores de energía solar en Biobío'));
+    const provFresh = iSock.sent.slice(before);
+    const provGroup = provFresh.filter((s) => s.jid === GROUP_JID).map((s) => s.content.text || '').join('\n');
+    assert.ok(provGroup.includes('por privado'), 'La lista de proveedores no fue por DM: ' + provGroup);
+    const provDm = provFresh.filter((s) => s.jid === USER_A).map((s) => s.content.text || '').join('\n');
+    assert.ok(provDm.includes('Proveedores verificados'), 'Lista por DM: ' + provDm);
+  });
+
+  await test('grupo sin mención: ignora charla casual, offtopic y conversación entre miembros', async () => {
+    const before = iSock.sent.length;
+    for (const [user, text] of [
+      [USER_C, 'Hola a todos'],
+      [USER_C, 'jajaja qué buen partido ayer'],
+      [USER_C, '¿Quién ganó el partido de fútbol de ayer?'],
+      [NEW_MEMBER, 'Para ese circuito usa cable de 2,5 mm2 y diferencial de 30 mA según el RIC.']
+    ]) {
+      iBot.lastBotPrompt.clear();
+      // eslint-disable-next-line no-await-in-loop
+      await iBot.handleIncoming(groupMsg(user, text));
+    }
+    assert.strictEqual(iSock.sent.length, before, 'El bot respondió a mensajes que no pedían su ayuda');
+  });
+
+  await test('grupo sin mención: oferta de servicios deriva al registro por DM', async () => {
+    iBot.lastBotPrompt.clear();
+    const before = iSock.sent.length;
+    await iBot.handleIncoming(groupMsg(NEW_MEMBER, 'Ofrezco servicios de instalación de tableros eléctricos'));
+    const fresh = iSock.sent.slice(before);
+    const groupTexts = fresh.filter((s) => s.jid === GROUP_JID).map((s) => s.content.text || '').join('\n');
+    assert.ok(groupTexts.includes('proveedor verificado'), 'No ofreció registro: ' + groupTexts);
+    const pending = await db.getPending(NEW_MEMBER);
+    assert.strictEqual(pending.flow, 'provider_registration');
+    await db.setPending(NEW_MEMBER, null);
+  });
+
+  await test('anti-flood: cooldown por usuario y máximo de respuestas por chat', async () => {
+    const floodConfig = intentConfig();
+    floodConfig.intent = { minConfidence: 0.75, perUserCooldownMs: 60000, maxPerChat: 50, windowMs: 60000, continuationMs: 120000 };
+    const fSock = new FakeSock();
+    const fBot = new InseBot({ db, config: floodConfig, logger: pino({ level: 'silent' }) });
+    fBot.sock = fSock;
+    fBot.refreshBotJids();
+    await fBot.handleIncoming(groupMsg(USER_C, '¿Qué diferencial debo usar en un circuito de enchufes?'));
+    const afterFirst = fSock.sent.length;
+    assert.ok(afterFirst > 0);
+    fBot.lastBotPrompt.clear();
+    await fBot.handleIncoming(groupMsg(USER_C, '¿Qué sección de conductor uso en un tablero eléctrico?'));
+    assert.strictEqual(fSock.sent.length, afterFirst, 'Se ignoró el cooldown por usuario');
+
+    const chatConfig = intentConfig();
+    chatConfig.intent = { minConfidence: 0.75, perUserCooldownMs: 0, maxPerChat: 1, windowMs: 60000, continuationMs: 0 };
+    const cSock = new FakeSock();
+    const cBot = new InseBot({ db, config: chatConfig, logger: pino({ level: 'silent' }) });
+    cBot.sock = cSock;
+    cBot.refreshBotJids();
+    await cBot.handleIncoming(groupMsg(USER_A, '¿Qué diferencial debo usar en un circuito de enchufes?'));
+    const one = cSock.sent.length;
+    assert.ok(one > 0);
+    cBot.lastBotPrompt.clear();
+    await cBot.handleIncoming(groupMsg(USER_B, '¿Qué sección de conductor uso en un tablero eléctrico?'));
+    assert.strictEqual(cSock.sent.length, one, 'Se ignoró el máximo de respuestas por chat');
+  });
+
+  await test('DM en lenguaje natural: voltios y ayuda sin comandos', async () => {
+    const dmSock = new FakeSock();
+    const dmBot = new InseBot({ db, config: intentConfig(), logger: pino({ level: 'silent' }) });
+    dmBot.sock = dmSock;
+    dmBot.refreshBotJids();
+    await dmBot.handleIncoming(dmMsg(USER_A, '¿Cuántos voltios tengo?'));
+    let dm = textsSentTo(dmSock, USER_A).join('\n');
+    assert.ok(dm.includes('Voltios de Comunidad'), 'No respondió voltios en DM: ' + dm);
+    const before = dmSock.sent.length;
+    await dmBot.handleIncoming(dmMsg(USER_A, '¿Qué puedes hacer?'));
+    dm = dmSock.sent.slice(before).map((s) => s.content.text || '').join('\n');
+    assert.ok(dm.includes('No necesitas comandos'), 'No mostró la ayuda en DM: ' + dm);
+  });
+
+  // -------------------------------------------------------------------------
   section('Motor de IA con cliente simulado (sin red)');
   // -------------------------------------------------------------------------
 
@@ -812,6 +989,47 @@ async function main() {
         feedback: 'dislike'
       });
       assert.deepStrictEqual(improved, { question: 'P normalizada', answer: 'R corregida', category: 'instalacion' });
+    } finally {
+      delete process.env.GEMINI_API_KEY;
+      gemini.resetClientForTests();
+    }
+  });
+
+  await test('con cliente simulado: classifyIntent usa JSON, thinking mínimo y no concede admin', async () => {
+    process.env.GEMINI_API_KEY = 'clave-simulada-de-prueba';
+    const calls = [];
+    gemini.setClientForTests({
+      models: {
+        async generateContent(req) {
+          calls.push(req);
+          return {
+            text: JSON.stringify({
+              intent: 'provider_search',
+              should_respond: true,
+              confidence: 0.91,
+              category: 'instalacion',
+              region: 'Valparaíso'
+            })
+          };
+        }
+      }
+    });
+    try {
+      const out = await gemini.classifyIntent({
+        text: 'hola, ando buscando quien me arregle el tablero en valpo',
+        chatType: 'group'
+      });
+      assert.strictEqual(out.intent, 'provider_search');
+      assert.strictEqual(out.should_respond, true);
+      assert.strictEqual(out.confidence, 0.91);
+      assert.strictEqual(out.region, 'Valparaíso');
+      assert.strictEqual(out.source, 'ai');
+      assert.strictEqual(out.needs_provider, true);
+      assert.strictEqual(out.command, null);
+      assert.strictEqual(calls.length, 1);
+      assert.strictEqual(calls[0].config.responseMimeType, 'application/json');
+      assert.ok(!('temperature' in calls[0].config));
+      assert.deepStrictEqual(calls[0].config.thinkingConfig, { thinkingLevel: 'MINIMAL' });
     } finally {
       delete process.env.GEMINI_API_KEY;
       gemini.resetClientForTests();

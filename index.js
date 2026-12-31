@@ -58,6 +58,10 @@ function onlyDigits(v) {
 function loadConfig(overrides = {}) {
   const env = process.env;
   const typingEnabled = env.DISABLE_TYPING_SIMULATION !== '1';
+  // Modo de respuesta en grupos: intent (por defecto, según intención del usuario),
+  // mention (solo menciones/respuestas/comandos) o all (preguntas del rubro).
+  const rawGroupMode = String(env.GROUP_REPLY_MODE || 'intent').toLowerCase();
+  const groupReplyMode = ['intent', 'mention', 'all'].includes(rawGroupMode) ? rawGroupMode : 'intent';
   const cfg = {
     botName: env.BOT_NAME || 'INSE AI',
     sessionsDir: env.SESSIONS_DIR || path.join(__dirname, 'sessions'),
@@ -65,7 +69,16 @@ function loadConfig(overrides = {}) {
     ownerNumbers: parseCsv(env.OWNER_NUMBER || env.ADMIN_NUMBERS).map(onlyDigits).filter(Boolean),
     adminNumbers: [...new Set([...parseCsv(env.ADMIN_NUMBERS).map(onlyDigits), ...parseCsv(env.OWNER_NUMBER).map(onlyDigits)].filter(Boolean))],
     allowedGroups: parseCsv(env.ALLOWED_GROUPS),
-    groupReplyAll: String(env.GROUP_REPLY_MODE || 'mention').toLowerCase() === 'all',
+    groupReplyMode,
+    groupReplyAll: groupReplyMode === 'all',
+    // Enrutador de intenciones para grupos (sin comandos ni mención obligatoria)
+    intent: {
+      minConfidence: Math.min(0.99, Math.max(0.3, Number(env.INTENT_MIN_CONFIDENCE || 0.75))),
+      perUserCooldownMs: Math.max(0, Number(env.INTENT_USER_COOLDOWN_MS || 3000)),
+      maxPerChat: Math.max(1, Number(env.INTENT_MAX_PER_CHAT || 8)),
+      windowMs: Math.max(10000, Number(env.INTENT_WINDOW_MS || 60000)),
+      continuationMs: Math.max(0, Number(env.INTENT_CONTINUATION_MS || 120000))
+    },
     researchTimeoutMs: Math.max(15000, Number(env.RESEARCH_TIMEOUT_MS || 90000)),
     bubbleMaxLen: Math.max(200, Number(env.BUBBLE_MAX_LEN || 650)),
     maxBubbles: Math.max(1, Number(env.MAX_BUBBLES || 4)),
@@ -235,15 +248,16 @@ function helpText(botName = 'INSE AI') {
   return [
     `🤖 *${botName}* — Asistente para instaladores eléctricos SEC (Chile)`,
     '',
-    'Pregúntame directamente sobre instalaciones eléctricas y normativa SEC/RIC. En grupos, etiquétame o responde a mis mensajes.',
+    'No necesitas comandos: escríbeme en lenguaje natural lo que necesitas y te entiendo. Por ejemplo:',
+    '• «¿Qué diferencial debo usar en un circuito de enchufes?»',
+    '• «Necesito un electricista en Valparaíso»',
+    '• «¿Cuántos voltios tengo?» o «Muéstrame el ranking»',
+    '• «Muéstrame los proveedores de energía solar en Biobío»',
+    '• «Quiero registrarme como proveedor»',
     '',
-    '*Comandos:*',
-    '• !menu — esta ayuda',
-    '• !proveedores [categoría] [región] — te envío contactos verificados por DM',
-    '• !registrar — registrar tus servicios como proveedor verificado',
-    '• !perfil — ver tu perfil profesional',
-    '• !voltios — tu reputación y rangos',
-    '• !rank — ranking de especialistas',
+    'En grupos respondo automáticamente cuando detecto que tu mensaje pide ayuda técnica, un proveedor o registrar servicios; no hace falta etiquetarme (mencionarme o responderme también funciona).',
+    '',
+    'Comandos opcionales: !menu, !proveedores [categoría] [región], !registrar, !perfil, !voltios, !rank, !estado.',
     '',
     'Categorías: emergencia, certificacion, solar, automatizacion, motores, proyectos, mantencion, materiales, instalacion.',
     '',
@@ -276,6 +290,9 @@ class InseBot {
     this.sendQueue = Promise.resolve();
     this.lastSendAt = 0;
     this.lastChatSendAt = new Map(); // chatId -> ts
+    this.intentCooldown = new Map(); // `${chatId}:${userId}` -> ts (anti-flood de respuestas por intención)
+    this.intentWindow = new Map(); // chatId -> [ts] (ventana deslizante de respuestas por intención)
+    this.lastBotPrompt = new Map(); // chatId -> { userId, ts } (continuidad conversacional en grupo)
     this.pruneTimer = null;
     this.reconnectTimer = null;
     this.reconnectAttempt = 0;
@@ -457,6 +474,15 @@ class InseBot {
     }
     for (const [k, entry] of this.sentMessages) if (now - entry.ts > 60 * 60 * 1000) this.sentMessages.delete(k);
     for (const [k, ts] of this.lastChatSendAt) if (now - ts > 10 * 60 * 1000) this.lastChatSendAt.delete(k);
+    for (const [k, ts] of this.intentCooldown) if (now - ts > 10 * 60 * 1000) this.intentCooldown.delete(k);
+    for (const [k, list] of this.intentWindow) {
+      const windowMs = this.config.intent?.windowMs || 60000;
+      const recent = list.filter((t) => now - t < windowMs);
+      if (recent.length) this.intentWindow.set(k, recent);
+      else this.intentWindow.delete(k);
+    }
+    const continuationMs = this.config.intent?.continuationMs || 120000;
+    for (const [k, entry] of this.lastBotPrompt) if (now - entry.ts > continuationMs) this.lastBotPrompt.delete(k);
   }
 
   isDuplicate(messageId) {
@@ -702,6 +728,7 @@ class InseBot {
     });
     const { messageIds } = await this.sendHuman(chatId, response, { mentions, quote, maxBubbles });
     if (messageIds.length) await this.db.addBotMessages(messageIds, interactionId);
+    if (chatType === 'group') this.lastBotPrompt.set(chatId, { userId, ts: Date.now() });
     return { interactionId, messageIds };
   }
 
@@ -790,17 +817,30 @@ class InseBot {
     const isDM = !isGroup;
     const addressed = isDM || this.isAddressedToBot({ msg, text, contextInfo, parsed });
 
-    if (!addressed) {
-      if (isGroup && this.config.groupReplyAll && text && parsed.type === 'text') {
-        const topic = security.classifyTopic(text);
-        if (topic.allowed && topic.onScore > 0 && /[?¿]/.test(text)) {
-          await this.handleAddressed({ msg, chatId, isGroup, senderId, senderName, text, parsed, contextInfo });
-        }
+    if (addressed) {
+      await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
+      return;
+    }
+    if (!isGroup || !text || parsed.type !== 'text') return;
+
+    // Modo clásico: responde automáticamente solo preguntas del rubro en grupo.
+    if (this.config.groupReplyMode === 'all') {
+      const topic = security.classifyTopic(text);
+      if (topic.allowed && topic.onScore > 0 && /[?¿]/.test(text)) {
+        await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
       }
       return;
     }
+    if (this.config.groupReplyMode !== 'intent') return;
 
-    await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
+    // Continuidad: si el bot acaba de responder a esta persona en el grupo, su
+    // siguiente mensaje se atiende como parte de la misma conversación.
+    if (this.isIntentContinuation(chatId, senderId)) {
+      await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
+      return;
+    }
+
+    await this.maybeHandleByIntent({ msg, chatId, senderId, senderAltId, senderName, text, parsed, contextInfo });
   }
 
   mentionsBot(contextInfo, text) {
@@ -928,6 +968,162 @@ class InseBot {
     return false;
   }
 
+  // ------------------------- Interacción basada en intención -------------------------
+
+  isIntentContinuation(chatId, userId) {
+    const entry = this.lastBotPrompt.get(chatId);
+    if (!entry) return false;
+    const ttl = this.config.intent?.continuationMs ?? 120000;
+    if (Date.now() - entry.ts > ttl) {
+      this.lastBotPrompt.delete(chatId);
+      return false;
+    }
+    return entry.userId === userId;
+  }
+
+  /** Anti-flood para respuestas inferidas por intención (no aplica a menciones/comandos ni DM). */
+  allowIntentResponse(chatId, userId) {
+    const cfg = this.config.intent || {};
+    const now = Date.now();
+    const key = `${chatId}:${userId}`;
+    const last = this.intentCooldown.get(key) || 0;
+    if (now - last < (cfg.perUserCooldownMs ?? 3000)) return false;
+    const windowMs = cfg.windowMs || 60000;
+    const recent = (this.intentWindow.get(chatId) || []).filter((t) => now - t < windowMs);
+    if (recent.length >= (cfg.maxPerChat || 8)) {
+      this.intentWindow.set(chatId, recent);
+      return false;
+    }
+    recent.push(now);
+    this.intentWindow.set(chatId, recent);
+    this.intentCooldown.set(key, now);
+    return true;
+  }
+
+  shouldAskIntentAI({ text }) {
+    if (!gemini.isConfigured()) return false;
+    const clean = String(text || '').trim();
+    if (clean.length < 12) return false;
+    const topic = security.classifyTopic(clean);
+    if (topic.offScore > 0 && topic.onScore === 0) return false;
+    if (!gemini.looksLikeQuestion(clean)) return false;
+    return topic.onScore >= 1 || security.detectProviderRequest(clean) || security.detectProviderOffer(clean);
+  }
+
+  /**
+   * Enrutador de grupo sin comandos ni mención: detecta si el mensaje busca al
+   * asistente (consulta técnica, proveedor, oferta de servicios, datos propios)
+   * y responde; ignora charla casual y conversaciones entre miembros.
+   */
+  async maybeHandleByIntent({ msg, chatId, senderId, senderAltId = '', senderName, text, parsed, contextInfo }) {
+    const clean = String(text || '').trim();
+    if (!clean || clean.length < 3) return;
+    const minConfidence = this.config.intent?.minConfidence ?? 0.75;
+    const quotedRaw = contextInfo?.participant ? normalizeJid(contextInfo.participant) : '';
+    const quotedHuman = Boolean(quotedRaw && !this.botJidsList().includes(quotedRaw));
+
+    const heuristic = gemini.heuristicIntent({ text: clean, chatType: 'group', addressed: false, quotedHuman });
+    let intent = heuristic;
+
+    const askAI =
+      gemini.isConfigured() &&
+      !quotedHuman &&
+      !heuristic.command &&
+      ((!heuristic.should_respond && this.shouldAskIntentAI({ text: clean })) ||
+        (heuristic.should_respond && heuristic.confidence < minConfidence));
+    if (askAI) {
+      const ai = await gemini.classifyIntent({ text: clean, chatType: 'group', addressed: false, quotedHuman });
+      if (ai) intent = ai;
+    }
+
+    if (!intent || !intent.should_respond) {
+      this.logger.debug({ chatId, senderId, intent: intent?.intent, confidence: intent?.confidence }, 'Mensaje de grupo ignorado (sin intención que requiera al bot)');
+      return;
+    }
+    if (intent.confidence < minConfidence) {
+      this.logger.debug({ chatId, senderId, intent: intent.intent, confidence: intent.confidence }, 'Intención bajo el umbral de confianza');
+      return;
+    }
+    // Saludos/gracias/charla/offtopic no se responden sin dirección explícita
+    if (
+      !intent.command &&
+      ['greeting', 'thanks', 'smalltalk', 'human_conversation', 'off_topic', 'other'].includes(intent.intent)
+    ) {
+      return;
+    }
+    // Comandos de administración inferidos: solo si quien escribe es admin (en silencio si no)
+    if (intent.adminOnly && !this.isAdminUser(senderId, senderAltId)) {
+      this.logger.debug({ chatId, senderId }, 'Acción administrativa inferida ignorada (no admin)');
+      return;
+    }
+    if (!this.allowIntentResponse(chatId, senderId)) {
+      this.logger.debug({ chatId, senderId }, 'Respuesta por intención limitada por anti-flood');
+      return;
+    }
+
+    this.logger.info(
+      { chatId, senderId, intent: intent.intent, confidence: intent.confidence, source: intent.source },
+      'Respuesta activada por intención'
+    );
+    await this.dispatchIntent({ intent, msg, chatId, isGroup: true, senderId, senderAltId, senderName, text: clean, parsed, contextInfo, quote: msg });
+  }
+
+  async dispatchIntent({ intent, msg, chatId, isGroup, senderId, senderAltId = '', senderName, text, parsed, contextInfo, quote }) {
+    void parsed;
+    void contextInfo;
+    const chatType = isGroup ? 'group' : 'dm';
+    const quoteArg = isGroup ? quote || msg : null;
+
+    if (intent.command && intent.command.name) {
+      await this.handleCommand({
+        command: { name: intent.command.name, args: intent.command.args || '', known: true },
+        msg,
+        chatId,
+        isGroup,
+        senderId,
+        senderAltId,
+        senderName,
+        quote: quoteArg,
+        originalText: text
+      });
+      return;
+    }
+
+    switch (intent.intent) {
+      case 'provider_search':
+        await this.handleProviderMatchmaking({
+          msg,
+          chatId,
+          isGroup,
+          senderId,
+          senderName,
+          text,
+          cls: { ...intent, category: intent.category || 'general', region: intent.region || security.extractRegion(text) },
+          quote: quoteArg
+        });
+        return;
+      case 'service_offer':
+        await this.handleServiceOffer({ msg, chatId, isGroup, senderId, senderName, text, quote: quoteArg });
+        return;
+      case 'technical_question':
+        await this.handleTechnicalQuestion({
+          msg,
+          chatId,
+          isGroup,
+          senderId,
+          senderName,
+          text,
+          cls: intent,
+          topicCheck: security.classifyTopic(text),
+          quote: quoteArg
+        });
+        return;
+      default:
+        this.logger.debug({ intent: intent.intent }, 'Intención sin manejador directo');
+    }
+    void chatType;
+  }
+
   canAward(userId) {
     const date = todayKey();
     const rec = this.dailyAwards.get(userId);
@@ -1000,7 +1196,7 @@ class InseBot {
           userId: senderId,
           userName: senderName,
           message: text,
-          response: 'No reconocí ese comando. Escribe *!menu* para ver todo lo que puedo hacer.',
+          response: 'No reconocí ese comando. Puedes escribirme en lenguaje natural lo que necesitas o *!menu* para ver la ayuda.',
           topic: 'command',
           quote
         });
@@ -1059,11 +1255,44 @@ class InseBot {
       }
     }
 
+    // 4b) Acciones pedidas en lenguaje natural (sin comandos): perfil, voltios, ranking,
+    // proveedores, registrar, ayuda y administración de proveedores.
+    const natural = security.detectNaturalCommand(text);
+    if (natural) {
+      if (natural.adminOnly && !this.isAdminUser(senderId, senderAltId)) {
+        if (!isGroup) {
+          await this.recordAndSend({
+            chatId,
+            chatType,
+            userId: senderId,
+            userName: senderName,
+            message: text,
+            response: 'Esa acción es solo para administradores del bot.',
+            topic: 'command',
+            category: 'general',
+            quote
+          });
+        }
+        return;
+      }
+      await this.handleCommand({
+        command: { name: natural.name, args: natural.args || '', known: true },
+        msg,
+        chatId,
+        isGroup,
+        senderId,
+        senderAltId,
+        senderName,
+        quote
+      });
+      return;
+    }
+
     // 5) Saludos / agradecimientos rápidos (sin consumir IA)
     if (GREETING_REGEX.test(text)) {
       const response = isGroup
-        ? `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy INSE AI. Puedes mencionarme con tu consulta eléctrica o escribir *!menu* para ver comandos.`
-        : `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy *INSE AI*, tu asistente para instalaciones eléctricas y normativa SEC (Chile).\n\nPuedes preguntarme lo que necesites sobre tableros, empalmes, certificación TE1/TE2/TE3, Pliegos RIC y más.\n\nEscribe *!menu* para ver todo lo que puedo hacer.`;
+        ? `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy INSE AI. Escríbeme tu consulta eléctrica o lo que necesites del grupo (también puedes mencionarme).`
+        : `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy *INSE AI*, tu asistente para instalaciones eléctricas y normativa SEC (Chile).\n\nPuedes preguntarme lo que necesites sobre tableros, empalmes, certificación TE1/TE2/TE3, Pliegos RIC y más.\n\nNo necesitas comandos: pregúntame en tus palabras, por ejemplo «¿Cuántos voltios tengo?» o «Necesito un electricista en Valparaíso».`;
       await this.recordAndSend({
         chatId,
         chatType,
@@ -1305,7 +1534,7 @@ class InseBot {
 
     if (!providers.length) {
       const response =
-        'Todavía no tengo proveedores verificados registrados para esa necesidad. Si eres instalador o proveedor, escribe *!registrar* y te guío para aparecer en el directorio.';
+        'Todavía no tengo proveedores verificados registrados para esa necesidad. Si eres instalador o proveedor, dime «quiero registrarme como proveedor» (o escribe *!registrar*) y te guío para aparecer en el directorio.';
       await this.recordAndSend({
         chatId,
         chatType,
@@ -1392,7 +1621,7 @@ class InseBot {
     const chatType = isGroup ? 'group' : 'dm';
     const existing = await this.db.getProviderByUser(senderId);
     if (existing && existing.status === 'active') {
-      const response = 'Ya tienes una ficha de proveedor verificada en el directorio. Si quieres actualizarla, escribe *!registrar* y te guío de nuevo.';
+      const response = 'Ya tienes una ficha de proveedor verificada en el directorio. Si quieres actualizarla, dime «quiero actualizar mi ficha de proveedor» (o escribe *!registrar*) y te guío de nuevo.';
       await this.recordAndSend({ chatId, chatType, userId: senderId, userName: senderName, message: text, response, topic: 'commercial_offer', category: 'general', quote });
       return;
     }
@@ -1446,7 +1675,7 @@ class InseBot {
         senderId,
         senderName,
         message: clean,
-        response: 'Listo, cancelé el proceso. Cuando quieras retomarlo escribe *!menu*.',
+        response: 'Listo, cancelé el proceso. Cuando quieras retomarlo, pídemelo en tus palabras o escribe *!menu*.',
         topic: 'flow_cancelled'
       });
       return;
@@ -1468,7 +1697,7 @@ class InseBot {
           senderId,
           senderName,
           message: clean,
-          response: 'Perdí el hilo de ese proceso. Escribe *!menu* para ver lo que puedo hacer.',
+          response: 'Perdí el hilo de ese proceso. Pregúntame en tus palabras o escribe *!menu* para ver lo que puedo hacer.',
           topic: 'flow_unknown'
         });
     }
@@ -1482,7 +1711,7 @@ class InseBot {
       await this.db.setPending(userId, null);
       await this.sendDM(
         userId,
-        `¡Hola de nuevo${existing.name ? ' ' + existing.name : ''}! 👋 Ya tienes tu perfil profesional registrado en INSE AI. Escribe *!menu* si necesitas algo o *!registrar* para ofrecer tus servicios como proveedor verificado.`
+        `¡Hola de nuevo${existing.name ? ' ' + existing.name : ''}! 👋 Ya tienes tu perfil profesional registrado en INSE AI. Pídeme lo que necesites en tus palabras (o escribe *!menu*), y si quieres ofrecer tus servicios dime «quiero registrarme como proveedor».`
       );
       return;
     }
@@ -1558,8 +1787,8 @@ class InseBot {
       '',
       'Con esto ya participas en la comunidad y sumas *Voltios* cuando ayudas a otros.',
       '',
-      '¿Ofreces servicios y quieres aparecer en el directorio de *proveedores verificados*? Escríbeme *!registrar* y te guío.',
-      'Escribe *!menu* para ver todo lo que puedo hacer.'
+      '¿Ofreces servicios y quieres aparecer en el directorio de *proveedores verificados*? Dime «quiero registrarme como proveedor» (o escribe *!registrar*) y te guío.',
+      'No necesitas comandos: pregúntame en tus palabras lo que necesites (o escribe *!menu* para ver la ayuda).'
     ].join('\n');
     await reply(summary);
   }
@@ -1584,7 +1813,7 @@ class InseBot {
         senderName,
         message: text,
         response:
-          'Sin problema. Seguiré moderando los enlaces y contactos del grupo para mantenerlo ordenado. Si algún día quieres promocionar tus servicios, escribe *!registrar*.',
+          'Sin problema. Seguiré moderando los enlaces y contactos del grupo para mantenerlo ordenado. Si algún día quieres promocionar tus servicios, dime «quiero registrarme como proveedor» y te guío.',
         topic: 'provider_offer'
       });
       return;
@@ -1771,14 +2000,14 @@ class InseBot {
                 : 'Ya apareces en el directorio de proveedores verificados: cuando alguien pida un especialista de tu categoría y región, INSE AI te recomendará por mensaje privado.',
               '',
               'El distintivo ⭐ *Proveedor Pro* lo asigna un administrador tras verificar tus antecedentes.',
-              'Para modificar tu ficha escribe *!registrar*. Para ver tus datos, *!perfil*.'
+              'Para modificar tu ficha dime «quiero actualizar mi ficha de proveedor» (o escribe *!registrar*). Para ver tus datos, pregunta «¿cuál es mi perfil?».'
             ].join('\n')
           );
           return;
         }
         if (isNo(text)) {
           await this.db.setPending(senderId, null);
-          await reply('Entendido, no publiqué tu ficha. Puedes retomarlo cuando quieras con *!registrar*.');
+          await reply('Entendido, no publiqué tu ficha. Puedes retomarlo cuando quieras diciéndome «quiero registrarme como proveedor» o con *!registrar*.');
           return;
         }
         await reply('Responde *SÍ* para publicar tu ficha o *NO* para cancelar. (Escribe *cancelar* para salir).');
@@ -1786,7 +2015,7 @@ class InseBot {
       }
       default:
         await this.db.setPending(senderId, null);
-        await reply('Algo se desordenó con el registro. Escribe *!registrar* para comenzar de nuevo.');
+        await reply('Algo se desordenó con el registro. Dime «quiero registrarme como proveedor» o escribe *!registrar* para comenzar de nuevo.');
     }
   }
 
@@ -1996,7 +2225,7 @@ class InseBot {
       }
 
       default:
-        await reply('Comando no reconocido. Escribe *!menu* para ver la lista de comandos.');
+        await reply('Comando no reconocido. Escríbeme lo que necesitas en tus palabras o usa *!menu* para ver la ayuda.');
     }
   }
 
@@ -2011,7 +2240,7 @@ class InseBot {
       providers = await this.db.findProviders({ limit: 5 });
     }
     if (!providers.length) {
-      await reply('Todavía no hay proveedores verificados en el directorio. Si eres instalador o proveedor, escribe *!registrar*.');
+      await reply('Todavía no hay proveedores verificados en el directorio. Si eres instalador o proveedor, dime «quiero registrarme como proveedor» o escribe *!registrar*.');
       return;
     }
 
@@ -2264,7 +2493,7 @@ class InseBot {
         '',
         'Soy *INSE AI*, el asistente del grupo. Puedes consultarme sobre instalaciones eléctricas, normativa SEC y Pliegos Técnicos RIC.',
         'Te escribí por privado para hacerte unas preguntas rápidas y armar tu perfil profesional.',
-        'Recuerda: aquí no se permiten enlaces externos ni contactos personales. Si ofreces servicios, regístrate como proveedor verificado con *!registrar*.'
+        'Recuerda: aquí no se permiten enlaces externos ni contactos personales. Si ofreces servicios, dime «quiero registrarme como proveedor» y te guío para aparecer en el directorio verificado.'
       ].join('\n');
       try {
         await this.sendHuman(chatId, welcome, { mentions: [p] });

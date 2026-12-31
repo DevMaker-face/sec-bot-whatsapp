@@ -453,7 +453,8 @@ function getSecretValues() {
 // ---------------------------------------------------------------------------
 
 const PROVIDER_REQUEST_PATTERNS = [
-  /\b(recomienda|recomiendan|recomienden|recomiendame|alguien\s+(?:que|bueno)|conocen\s+a|me\s+pueden\s+recomendar)\b/i,
+  /\b(recomienda|recomiendan|recomienden|recomiendame|alguien\s+(?:que|bueno)|conocen\s+a|conoce\s+a|me\s+pueden\s+recomendar)\b/i,
+  /\b(alguien|qui[eé]n)\b[^.]{0,25}\b(conoce|sabe\s+de|tiene\s+el\s+dato|me\s+puede\s+(?:ayudar|recomendar|pasar|conectar))\b[^.]{0,45}\b(electricista|instalador|t[eé]cnico|proveedor|maestro|experto|empresa|especialista)\b/i,
   /\b(necesito|busco|requiero|quiero|me\s+hace\s+falta)\b[^.]{0,50}\b(electricista|instalador|tecnico|técnico|proveedor|maestro|experto|profesional|empresa|especialista)\b/i,
   /\b(electricista|instalador|proveedor|tecnico|técnico|experto|maestro)\b[^.]{0,40}\b(cerca|en\s+mi|disponible|de\s+confianza|certificado|recomendado|bueno|para)\b/i,
   /\b(cotizar|cotizacion|cotización|presupuesto|contratar|contacto\s+de|datos\s+de\s+contacto|numero\s+de|número\s+de)\b[^.]{0,35}\b(electricista|instalador|proveedor|empresa|tecnico|técnico)\b/i,
@@ -529,6 +530,146 @@ function parseCommand(text) {
   return { name, args: (m[2] || '').trim(), known: true };
 }
 
+// ---------------------------------------------------------------------------
+// Intención en lenguaje natural (sin comandos)
+// ---------------------------------------------------------------------------
+
+function extractCommandId(text) {
+  const s = String(text || '');
+  const m =
+    s.match(/#\s*(\d{1,6})\b/) ||
+    s.match(/\b(?:id|nro\.?|n[uú]mero|n[°º]\.?)\s*#?\s*(\d{1,6})\b/i) ||
+    s.match(/\bproveedor(?:a)?\s*(?:n[°º]\.?\s*)?#?\s*(\d{1,6})\b/i) ||
+    s.match(/\b(\d{1,6})\b/);
+  return m ? m[1] : '';
+}
+
+/**
+ * Reglas de intención para las acciones que antes exigían comando (!menu, !perfil,
+ * !proveedores, !registrar, etc.). Se evalúan sobre texto normalizado (sin tildes,
+ * minúsculas) para reconocer lenguaje natural chileno.
+ */
+const NATURAL_COMMAND_RULES = [
+  {
+    name: 'estado',
+    adminOnly: true,
+    patterns: [
+      /\b(estado|status)\s+del?\s+(bot|sistema|asistente)\b/,
+      /\bcomo\s+(esta|anda)\s+el\s+(bot|sistema|asistente)\b/,
+      /\bestadisticas\s+del?\s+(bot|sistema|asistente)\b/
+    ]
+  },
+  {
+    name: 'pendientes',
+    adminOnly: true,
+    patterns: [
+      /\bproveedores?\s+pendientes\b/,
+      /\bpendientes?\s+de\s+(verificar|verificacion|aprobacion|revision)\b/,
+      /\bque\s+proveedores?\s+(faltan|estan\s+pendientes)\b/
+    ]
+  },
+  {
+    name: 'aprobar',
+    adminOnly: true,
+    argFn: extractCommandId,
+    patterns: [
+      /\b(aprueba|aprobar|aprueben|aprobemos|apruebeme|apruebalo)\b[^.]{0,30}\b(proveedor|pro\b|ficha)\b/,
+      /\b(dale|darle|da|dar|asignar|asignale|ponle|poner)\b[^.]{0,20}\b(pro\s+al\s+proveedor|proveedor\s+pro|estado\s+pro|el\s+pro)\b/,
+      /\b(proveedor\s+pro|estado\s+pro)\b/
+    ]
+  },
+  {
+    name: 'rechazar',
+    adminOnly: true,
+    argFn: extractCommandId,
+    patterns: [
+      /\b(rechaza|rechazar|rechacen|rechacemos|rechazalo|retira|retirar|retiren|retiralo|quita|quitar|quiten|quitalo|elimina|eliminar|eliminen)\b[^.]{0,30}\b(proveedor|ficha|directorio)\b/
+    ]
+  },
+  {
+    name: 'menu',
+    patterns: [
+      /^\s*(ayuda|menu|opciones|comandos|help|instrucciones)\s*[!?.]*\s*$/,
+      /\b(que|cuales)\s+(puedes|sabes|sabe|podrias)\s+hacer\b/,
+      /\b(que|cuales)\s+son\s+(tus|los)\s+(funciones|comandos|servicios|capacidades)\b/,
+      /\bcomo\s+(funcionas|funciona\s+(esto|el\s+bot)|te\s+(uso|hablo)|puedo\s+(usarte|hablarte|pedirte\s+ayuda))\b/,
+      /\b(muestrame|muestra|ver|dime)\s+(el\s+)?(menu|ayuda|opciones|comandos)\b/,
+      /\bnecesito\s+ayuda\s+(general|con\s+el\s+bot|para\s+usar(te)?)\b/
+    ]
+  },
+  {
+    name: 'perfil',
+    patterns: [
+      /^\s*(perfil|mi\s+perfil)\s*[!?.]*\s*$/,
+      /\b(ver|muestra|muestrame|dime|cual\s+es|como\s+(va|esta))\s+(mi|el)\s+(perfil|ficha|cuenta)\b/,
+      /\bmi\s+perfil\s+(profesional|en\s+inse|de\s+instalador)?\b/,
+      /^\s*quien\s+soy\s*[?]?\s*$/,
+      /\b(muestrame|dame|ver)\s+(mis\s+datos|mi\s+informacion)\b/
+    ]
+  },
+  {
+    name: 'voltios',
+    patterns: [
+      /\bcuantos?\s+voltios\s+(tengo|llevo|acumule|me\s+faltan|me\s+quedan)\b/,
+      /\bmis?\s+voltios\b/,
+      /\bmi\s+(reputacion|rango|puntaje|autoridad)\b/,
+      /\b(que|cual\s+es\s+mi)\s+rango\s+tengo\b/,
+      /^\s*(voltios|reputacion|rango)\s*[!?.]*\s*$/,
+      /\bcomo\s+(voy|estoy)\s+(en\s+)?(voltios|reputacion|el\s+ranking)\b/
+    ]
+  },
+  {
+    name: 'rank',
+    patterns: [
+      /\b(ranking|tabla\s+de\s+posiciones|mejores\s+expertos|top\s+(de\s+)?(expertos|instaladores)|lideres\s+de\s+la\s+comunidad)\b/,
+      /\bquien(es)?\s+(es|son)\s+(el|los|la)\s+mejor(es)?\s+(experto|instalador|miembro|de\s+la\s+comunidad)\b/,
+      /\bquien\s+(lidera|encabeza|tiene\s+mas\s+voltios)\b/
+    ]
+  },
+  {
+    name: 'registrar',
+    patterns: [
+      /\b(quiero|necesito|deseo|me\s+gustaria|como\s+puedo|como\s+hago\s+para|me\s+ayudas\s+a)\b[^.]{0,50}\b(registrarme|registrar(?:me)?|inscribirme|aparecer|figurar|publicar|anunciar|ofrecer|darme\s+de\s+alta)\b[^.]{0,60}\b(proveedor|proveedores|directorio|servicios|empresa|ficha|catalogo)\b/,
+      /\b(registrarme|registrar\s+(mis|mi)\s+(servicios|empresa|ficha|negocio)|darme\s+de\s+alta|inscribirme\s+como\s+proveedor)\b/,
+      /\b(actualizar|editar|modificar)\s+(mi\s+)?(ficha|perfil\s+de\s+proveedor|datos\s+de\s+proveedor)\b/,
+      /\bquiero\s+(ser|aparecer\s+como)\s+proveedor\b/,
+      /\bcomo\s+(me\s+)?(registro|inscribo|doy\s+de\s+alta)\s+(como\s+)?(proveedor|en\s+el\s+directorio|en\s+la\s+lista|para\s+ofrecer)\b/,
+      /\b(publicar|promocionar|anunciar)\s+(mis|nuestros)\s+servicios\b/
+    ]
+  },
+  {
+    name: 'proveedores',
+    argFn: (text) => String(text || '').trim(),
+    patterns: [
+      /^\s*proveedores?\b/,
+      /\b(lista|listado|directorio)\s+(de\s+)?proveedores\b/,
+      /\b(muestrame|muestra|dame|ver)\s+(los\s+|algunos\s+|todos\s+los\s+)?proveedores\b/,
+      /\b(que|cuales)\s+(son\s+los\s+)?proveedores\s+(hay|tienen|existen|estan\s+(disponibles|registrados|verificados)|verificados|registrados|disponibles)\b/,
+      /\bproveedores\s+(verificados|registrados|disponibles)\b/,
+      /\b(hay|tienen|existen)\s+(algun\s+)?proveedor(es)?\b/,
+      /\bbuscar\s+proveedores?\b/
+    ]
+  }
+];
+
+/**
+ * Detecta si un mensaje en lenguaje natural pide una acción que antes requería comando.
+ * @returns {{name: string, args: string, adminOnly: boolean, known: boolean} | null}
+ */
+function detectNaturalCommand(text) {
+  if (typeof text !== 'string') return null;
+  const clean = text.trim();
+  if (!clean || /^[!\/]/.test(clean)) return null;
+  const norm = normalizeText(clean);
+  for (const rule of NATURAL_COMMAND_RULES) {
+    if (rule.patterns.some((re) => re.test(norm))) {
+      const args = rule.argFn ? rule.argFn(clean) : '';
+      return { name: rule.name, args: args || '', adminOnly: Boolean(rule.adminOnly), known: true };
+    }
+  }
+  return null;
+}
+
 function isValidWaJid(jid) {
   return typeof jid === 'string' && /@(s\.whatsapp\.net|g\.us|c\.us|lid|broadcast)$/.test(jid) && jid.length < 80;
 }
@@ -576,6 +717,7 @@ module.exports = {
 
   // Varios
   parseCommand,
+  detectNaturalCommand,
   isValidWaJid,
   mentionTag,
 
