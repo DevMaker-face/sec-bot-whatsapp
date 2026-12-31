@@ -315,6 +315,12 @@ class InseBot {
     this.reconnectTimer = null;
     this.reconnectAttempt = 0;
     this.stopped = false;
+    this.paused = false; // pausa manual desde el panel de control
+    this.connectionState = 'starting'; // starting | connecting | qr | open | closed
+    this.lastQr = null; // { text, ts }
+    this.connectedAt = null;
+    this.startedAt = Date.now();
+    this.ignoreCloseCount = 0; // cierres provocados por reconexión manual
   }
 
   // ------------------------- Sesión WhatsApp -------------------------
@@ -327,6 +333,7 @@ class InseBot {
   }
 
   async connect() {
+    this.connectionState = 'connecting';
     const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, Browsers, makeCacheableSignalKeyStore } =
       await loadBaileys();
     const { state, saveCreds } = await useMultiFileAuthState(this.config.sessionsDir);
@@ -381,10 +388,22 @@ class InseBot {
   async onConnectionUpdate(update) {
     const { connection, lastDisconnect, qr } = update;
 
-    if (qr) this.printQr(qr);
+    if (qr) {
+      this.lastQr = { text: qr, ts: Date.now() };
+      this.connectionState = 'qr';
+      this.printQr(qr);
+    }
+
+    if (connection === 'connecting') {
+      this.connectionState = 'connecting';
+      return;
+    }
 
     if (connection === 'open') {
       this.reconnectAttempt = 0;
+      this.connectionState = 'open';
+      this.lastQr = null;
+      this.connectedAt = Date.now();
       this.refreshBotJids();
       this.logger.info(
         { user: this.sock?.user?.id, name: this.sock?.user?.name, ai: gemini.isConfigured() },
@@ -397,8 +416,15 @@ class InseBot {
     }
 
     if (connection === 'close') {
+      this.connectionState = 'closed';
+      this.connectedAt = null;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason?.loggedOut || statusCode === 401;
+      // Cierre provocado por una reconexión manual desde el panel: no reintentar.
+      if (this.ignoreCloseCount > 0) {
+        this.ignoreCloseCount--;
+        return;
+      }
       this.logger.warn({ statusCode }, 'Conexión de WhatsApp cerrada');
       if (loggedOut) {
         this.logger.error(
@@ -438,12 +464,19 @@ class InseBot {
 
   async stop() {
     this.stopped = true;
+    this.connectionState = 'closed';
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     for (const entry of this.pendingResearch.values()) {
       if (entry.timer) clearTimeout(entry.timer);
     }
     this.pendingResearch.clear();
+    for (const map of this.pendingIntents.values()) {
+      for (const entry of map.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+      }
+    }
+    this.pendingIntents.clear();
     try {
       this.sock?.end?.(undefined);
     } catch (_) {
@@ -454,6 +487,56 @@ class InseBot {
     } catch (_) {
       /* noop */
     }
+  }
+
+  // ------------------------- Control desde el panel -------------------------
+
+  pause() {
+    this.paused = true;
+  }
+
+  resume() {
+    this.paused = false;
+  }
+
+  async reconnect() {
+    if (this.stopped) throw new Error('El bot está detenido.');
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.connectionState = 'connecting';
+    this.lastQr = null;
+    if (this.sock) {
+      this.ignoreCloseCount++;
+      try {
+        this.sock.end?.(undefined);
+      } catch (_) {
+        /* noop */
+      }
+    }
+    this.sock = null;
+    const guard = setTimeout(() => {
+      this.ignoreCloseCount = 0;
+    }, 5000);
+    if (guard.unref) guard.unref();
+    await this.connect();
+  }
+
+  getStatusSnapshot() {
+    return {
+      state: this.connectionState,
+      connected: this.connectionState === 'open' && Boolean(this.sock?.user),
+      paused: Boolean(this.paused),
+      stopped: Boolean(this.stopped),
+      startedAt: this.startedAt,
+      connectedAt: this.connectedAt,
+      uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+      botJids: this.botJidsList(),
+      botName: this.sock?.user?.name || this.config.botName || 'INSE AI',
+      qrText: this.lastQr?.text || null,
+      qrTs: this.lastQr?.ts || null
+    };
   }
 
   refreshBotJids() {
@@ -792,6 +875,7 @@ class InseBot {
   }
 
   async handleIncoming(msg) {
+    if (this.paused) return;
     if (!msg || !msg.key || !msg.message) return;
     const key = msg.key;
     const chatId = key.remoteJid;
@@ -3100,7 +3184,8 @@ function todayKey() {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+  const panelModule = require('./panel');
+  const logger = panelModule.createLogger(process.env.LOG_LEVEL || 'info');
   const config = loadConfig();
 
   if (!fs.existsSync(config.sessionsDir)) fs.mkdirSync(config.sessionsDir, { recursive: true });
@@ -3112,8 +3197,32 @@ async function main() {
   const bot = new InseBot({ db, config, logger });
   await bot.start();
 
+  let panel = null;
+  if (String(process.env.PANEL_ENABLED || '1') !== '0') {
+    try {
+      panel = panelModule.createPanelServer({
+        bot,
+        logger,
+        reloadConfig: () => loadConfig()
+      });
+      const panelUrl = await panel.start();
+      logger.info(
+        { url: panelUrl, token: panel.generatedToken ? panel.token : '(PANEL_TOKEN)' },
+        'Panel de control disponible'
+      );
+    } catch (err) {
+      logger.warn({ err: err?.message }, 'No se pudo iniciar el panel de control');
+      panel = null;
+    }
+  }
+
   const shutdown = async (signal) => {
     logger.info({ signal }, 'Apagando INSE AI...');
+    try {
+      if (panel) await panel.stop();
+    } catch (_) {
+      /* noop */
+    }
     try {
       await bot.stop();
     } catch (_) {

@@ -95,6 +95,28 @@ WhatsApp del número del bot (*Dispositivos vinculados → Vincular un dispositi
 La sesión queda guardada en `sessions/`; en arranques siguientes no pide QR.
 Si la sesión vence o se cierra (logout), borra `sessions/` y vuelve a iniciar.
 
+## Panel de configuración y control
+
+Al iniciar el bot se levanta un panel web local (por defecto en `http://127.0.0.1:3010`)
+para administrarlo sin editar archivos a mano. En la consola aparece la URL y el token de
+acceso (usa `PANEL_TOKEN` en `.env` o deja que se genere uno aleatorio por sesión).
+
+- **Resumen**: estado de la conexión de WhatsApp, QR para vincular/revincular (también
+  visible en el panel), tiempo activo y métricas (interacciones, proveedores, señales
+  aprendidas...). Botones para **pausar/reanudar** las respuestas y **reconectar** la sesión.
+- **Configuración**: edita las variables más usadas (modo en grupos, intención, anti-flood,
+  tiempos de tipeo/envío, administración, modelos de IA...) con validación; se guardan en
+  `.env` y se aplican en caliente cuando corresponde. Los secretos (API key) nunca se
+  muestran.
+- **Proveedores**: lista los proveedores registrados y permite aprobarlos como ⭐ Pro o
+  retirarlos, avisándoles por DM.
+- **Aprendizaje**: muestra las señales implícitas acumuladas (`must_respond`,
+  `wait_for_human`, `suppress`) y permite limpiarlas.
+- **Interacciones** y **Registros**: últimas conversaciones atendidas y logs en vivo del bot.
+
+Variables: `PANEL_ENABLED` (1/0), `PANEL_HOST` (por defecto `127.0.0.1`), `PANEL_PORT`
+(por defecto `3010`) y `PANEL_TOKEN`. El panel exige el token en todas las rutas `/api/*`.
+
 ## Interacción por intención (sin comandos)
 
 Escríbele al bot como le escribirías a un colega; infiere la intención del mensaje:
@@ -137,7 +159,10 @@ heurístico local.
 | `database.js` | Capa SQLite (backend `sqlite3` o `node:sqlite`): interacciones, conocimiento, proveedores, reputación, perfiles. |
 | `gemini.js` | Motor de inteligencia: RAG técnico, enrutador de intención, clasificación, matchmaking, investigación web, automejora. |
 | `security.js` | Prompt inmutable, anti-injection, control temático, intención en lenguaje natural, moderación de enlaces, redacción de secretos. |
-| `test/smoke.js` | Pruebas de humo sin red ni WhatsApp (seguridad, base de datos, IA simulada, orquestador). |
+| `context.js` | Seguimiento de hilos/contextos por chat: similitud de tema y cierre por inactividad/desinterés. |
+| `panel.js` | Servidor y API del panel local de configuración y control (estado, QR, `.env`, proveedores, aprendizaje, logs). |
+| `panel-ui.html` | Interfaz web del panel (vanilla JS, sin build). |
+| `test/smoke.js` | Pruebas de humo sin red ni WhatsApp (seguridad, base de datos, IA simulada, orquestador, panel). |
 
 ## Pruebas
 

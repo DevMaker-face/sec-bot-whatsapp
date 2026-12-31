@@ -1464,6 +1464,164 @@ async function main() {
   });
 
   // -------------------------------------------------------------------------
+  section('Panel de configuración y control (panel.js)');
+  // -------------------------------------------------------------------------
+
+  await test('panel: auth por token, estado/QR, configuración en .env y caliente', async () => {
+    const panelModule = require('../panel');
+    const envFile = path.join(__dirname, `panel-${process.pid}-${Date.now()}.env`);
+    fs.writeFileSync(envFile, 'GROUP_REPLY_MODE=intent\n', 'utf8');
+    const savedEnv = {
+      GROUP_REPLY_MODE: process.env.GROUP_REPLY_MODE,
+      INTENT_WAIT_HUMAN_MS: process.env.INTENT_WAIT_HUMAN_MS
+    };
+    const panel = panelModule.createPanelServer({
+      bot,
+      token: 'tok-prueba-panel',
+      port: 0,
+      envPath: envFile,
+      reloadConfig: () => loadConfig()
+    });
+    const base = await panel.start();
+    try {
+      const html = await (await fetch(base + '/')).text();
+      assert.ok(html.includes('Panel de control'), 'No sirvió la interfaz');
+
+      const unauth = await fetch(base + '/api/status');
+      assert.strictEqual(unauth.status, 401, 'Sin token debía rechazar');
+
+      const headers = { Authorization: 'Bearer tok-prueba-panel' };
+      const status = await (await fetch(base + '/api/status', { headers })).json();
+      assert.strictEqual(status.ok, true);
+      assert.ok(status.bot && typeof status.bot.state === 'string');
+      assert.ok(status.stats && typeof status.stats.interactions === 'number');
+
+      const cfg = await (await fetch(base + '/api/config', { headers })).json();
+      assert.ok(cfg.items.some((i) => i.key === 'GROUP_REPLY_MODE'));
+      const secret = cfg.items.find((i) => i.key === 'GEMINI_API_KEY');
+      if (secret) {
+        assert.strictEqual(secret.value, '', 'Nunca debe exponer secretos');
+        assert.strictEqual(secret.type, 'secret');
+      }
+
+      const putRes = await fetch(base + '/api/config', {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ updates: { GROUP_REPLY_MODE: 'mention', INTENT_WAIT_HUMAN_MS: '1200' } })
+      });
+      const put = await putRes.json();
+      assert.strictEqual(put.ok, true);
+      assert.ok(put.applied.includes('GROUP_REPLY_MODE'));
+      const envText = fs.readFileSync(envFile, 'utf8');
+      assert.ok(envText.includes('GROUP_REPLY_MODE=mention'));
+      assert.ok(envText.includes('INTENT_WAIT_HUMAN_MS=1200'));
+      assert.strictEqual(bot.config.groupReplyMode, 'mention', 'No aplicó el cambio en caliente');
+      assert.strictEqual(bot.config.intent.waitForHumanMs, 1200);
+
+      const badPut = await fetch(base + '/api/config', {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ updates: { NO_EXISTE: 'x' } })
+      });
+      assert.strictEqual(badPut.status, 400);
+
+      const logs = await (await fetch(base + '/api/logs', { headers })).json();
+      assert.strictEqual(logs.ok, true);
+      assert.ok(Array.isArray(logs.logs));
+      const interactions = await (await fetch(base + '/api/interactions', { headers })).json();
+      assert.ok(interactions.ok && Array.isArray(interactions.interactions));
+      const signals = await (await fetch(base + '/api/signals', { headers })).json();
+      assert.ok(signals.ok && Array.isArray(signals.signals));
+    } finally {
+      await panel.stop();
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      try {
+        fs.unlinkSync(envFile);
+      } catch (_) {
+        /* noop */
+      }
+    }
+  });
+
+  await test('panel: pausar/reanudar el bot y aprobar/rechazar proveedores', async () => {
+    const panelModule = require('../panel');
+    const envFile = path.join(__dirname, `panel-ctl-${process.pid}-${Date.now()}.env`);
+    const panel = panelModule.createPanelServer({
+      bot,
+      token: 'tok-ctl',
+      port: 0,
+      envPath: envFile,
+      reloadConfig: () => loadConfig()
+    });
+    const base = await panel.start();
+    const headers = { Authorization: 'Bearer tok-ctl', 'Content-Type': 'application/json' };
+    bot.paused = false;
+    try {
+      // Pausa: el bot deja de responder mensajes
+      const pauseRes = await (await fetch(base + '/api/control', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'pause' })
+      })).json();
+      assert.strictEqual(pauseRes.ok, true);
+      assert.strictEqual(pauseRes.status.bot.paused, true);
+      const before = botSock.sent.length;
+      await bot.handleIncoming(dmMsg(USER_C, 'hola'));
+      assert.strictEqual(botSock.sent.length, before, 'En pausa no debía responder');
+      const resumeRes = await (await fetch(base + '/api/control', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'resume' })
+      })).json();
+      assert.strictEqual(resumeRes.status.bot.paused, false);
+
+      // Proveedores desde el panel
+      const prov = await db.registerProvider({
+        name: 'Panel Test',
+        company: 'Panel SpA',
+        category: 'instalacion',
+        region: 'Valparaíso',
+        userId: '56966660000@s.whatsapp.net'
+      });
+      const list = await (await fetch(base + '/api/providers', { headers })).json();
+      assert.ok(list.providers.some((p) => p.id === prov.id));
+      const approve = await (await fetch(base + `/api/providers/${prov.id}/approve`, {
+        method: 'POST',
+        headers,
+        body: '{}'
+      })).json();
+      assert.strictEqual(approve.ok, true);
+      assert.strictEqual(approve.provider.is_pro, 1);
+      assert.ok(textsSentTo(botSock, '56966660000@s.whatsapp.net').some((t) => /proveedor/i.test(t)), 'No avisó al proveedor aprobado');
+      const reject = await (await fetch(base + `/api/providers/${prov.id}/reject`, {
+        method: 'POST',
+        headers,
+        body: '{}'
+      })).json();
+      assert.strictEqual(reject.provider.status, 'rejected');
+      assert.strictEqual(reject.provider.is_pro, 0);
+
+      const unknown = await fetch(base + '/api/control', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'volar' })
+      });
+      assert.strictEqual(unknown.status, 400);
+    } finally {
+      bot.paused = false;
+      await panel.stop();
+      try {
+        fs.unlinkSync(envFile);
+      } catch (_) {
+        /* noop */
+      }
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // Limpieza y resumen
   // -------------------------------------------------------------------------
   try {

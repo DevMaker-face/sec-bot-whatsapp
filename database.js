@@ -555,6 +555,13 @@ class Database {
     return this._all("SELECT * FROM verified_providers WHERE is_pro = 0 ORDER BY created_at DESC LIMIT 30");
   }
 
+  /** Lista todos los proveedores (para el panel de control). */
+  async listProviders({ limit = 200 } = {}) {
+    this._assertReady();
+    const lim = Math.max(1, Math.min(500, Number(limit) || 200));
+    return this._all('SELECT * FROM verified_providers ORDER BY id DESC LIMIT ?', [lim]);
+  }
+
   async setProviderPro(id, isPro = 1, status = 'active') {
     this._assertReady();
     await this._run(

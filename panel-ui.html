@@ -1,0 +1,747 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INSE AI · Panel de control</title>
+<style>
+  :root {
+    --bg: #0c111d;
+    --panel: #121a2b;
+    --panel-2: #18233a;
+    --border: #25324d;
+    --text: #e8edf7;
+    --muted: #92a0bd;
+    --accent: #3b82f6;
+    --accent-2: #22c55e;
+    --danger: #ef4444;
+    --warn: #f59e0b;
+    --radius: 14px;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: radial-gradient(1200px 600px at 10% -10%, #17233d 0%, var(--bg) 60%); color: var(--text); min-height: 100vh; }
+  button, input, select { font: inherit; }
+  a { color: var(--accent); }
+  .hidden { display: none !important; }
+
+  /* Login */
+  #login { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .login-card { width: 100%; max-width: 400px; background: var(--panel); border: 1px solid var(--border); border-radius: 18px; padding: 28px; box-shadow: 0 24px 60px rgba(0,0,0,.45); }
+  .login-card h1 { margin: 0 0 6px; font-size: 22px; }
+  .login-card p { margin: 0 0 18px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .field label { font-size: 13px; color: var(--muted); }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(59,130,246,.2); }
+  .btn { background: var(--accent); color: white; border: 0; border-radius: 10px; padding: 10px 16px; cursor: pointer; font-weight: 600; transition: filter .15s; }
+  .btn:hover { filter: brightness(1.1); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); font-weight: 500; }
+  .btn.ghost:hover { background: var(--panel-2); }
+  .btn.warn { background: var(--warn); color: #1c1300; }
+  .btn.good { background: var(--accent-2); color: #04210f; }
+  .btn.danger { background: var(--danger); color: white; }
+  .btn.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+
+  /* Layout */
+  .app { max-width: 1240px; margin: 0 auto; padding: 20px; }
+  header.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 18px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo { width: 42px; height: 42px; border-radius: 12px; background: linear-gradient(135deg, #3b82f6, #22c55e); display: grid; place-items: center; font-weight: 800; font-size: 15px; color: #04121f; }
+  .brand h1 { margin: 0; font-size: 20px; }
+  .brand small { color: var(--muted); font-size: 12px; }
+  .status-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 999px; padding: 8px 14px; font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--accent-2); box-shadow: 0 0 8px var(--accent-2); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--danger); }
+
+  nav.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px; background: var(--panel); border: 1px solid var(--border); padding: 6px; border-radius: 12px; }
+  nav.tabs button { background: transparent; border: 0; color: var(--muted); padding: 9px 14px; border-radius: 8px; cursor: pointer; font-weight: 500; }
+  nav.tabs button.active { background: var(--panel-2); color: var(--text); }
+  nav.tabs button:hover { color: var(--text); }
+
+  .grid { display: grid; gap: 16px; }
+  .grid.cards { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; letter-spacing: .2px; }
+  .card .metric { font-size: 28px; font-weight: 700; margin-bottom: 2px; }
+  .card .label { color: var(--muted); font-size: 12.5px; }
+  .two-col { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .4px; }
+  tr:last-child td { border-bottom: 0; }
+  .table-wrap { overflow-x: auto; }
+  .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--panel-2); border: 1px solid var(--border); }
+  .badge.good { background: rgba(34,197,94,.15); color: #6ee7a8; border-color: rgba(34,197,94,.35); }
+  .badge.warn { background: rgba(245,158,11,.15); color: #fcd34d; border-color: rgba(245,158,11,.35); }
+  .badge.bad { background: rgba(239,68,68,.15); color: #fca5a5; border-color: rgba(239,68,68,.35); }
+  .badge.info { background: rgba(59,130,246,.15); color: #93c5fd; border-color: rgba(59,130,246,.35); }
+
+  .config-group { margin-bottom: 22px; }
+  .config-group h3 { margin: 0 0 12px; font-size: 14px; color: #b7c4dd; }
+  .config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .config-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .config-item .ci-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
+  .config-item label { font-weight: 600; font-size: 13.5px; }
+  .config-item .key { font-family: Consolas, monospace; font-size: 11px; color: var(--muted); }
+  .config-item .help { color: var(--muted); font-size: 12px; line-height: 1.45; }
+  .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 13px; color: var(--muted); }
+  .switch input { accent-color: var(--accent); width: 16px; height: 16px; }
+  .config-actions { position: sticky; bottom: 14px; display: flex; justify-content: flex-end; gap: 10px; padding: 12px; background: rgba(12,17,29,.85); backdrop-filter: blur(6px); border: 1px solid var(--border); border-radius: 12px; margin-top: 8px; }
+
+  .qr-box { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .qr-box img { width: 240px; height: 240px; background: #fff; border-radius: 12px; padding: 8px; }
+  pre.logs { margin: 0; background: #080d17; border: 1px solid var(--border); border-radius: 12px; padding: 14px; font-family: Consolas, monospace; font-size: 12px; line-height: 1.5; max-height: 520px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .log-line .lvl { font-weight: 700; margin-right: 8px; }
+  .lvl-50 { color: #fca5a5; } .lvl-40 { color: #fcd34d; } .lvl-30 { color: #93c5fd; } .lvl-20, .lvl-10 { color: #7c8aa5; }
+  .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: #17304d; border: 1px solid #2c4a6e; color: #dbeafe; padding: 12px 16px; border-radius: 12px; box-shadow: 0 12px 32px rgba(0,0,0,.4); opacity: 0; transform: translateY(10px); transition: all .2s; pointer-events: none; max-width: 360px; font-size: 13.5px; z-index: 100; }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.error { background: #3b1a1a; border-color: #7f2d2d; color: #fecaca; }
+  code { font-family: Consolas, monospace; font-size: 12px; background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+  <div id="login">
+    <form class="login-card" id="login-form">
+      <h1>INSE AI · Panel de control</h1>
+      <p>Ingresa el token de acceso del panel (<code>PANEL_TOKEN</code> en tu <code>.env</code> o el que apareció en la consola al iniciar el bot).</p>
+      <div class="field">
+        <label for="token-input">Token de acceso</label>
+        <input id="token-input" type="password" autocomplete="off" placeholder="Pega aquí el token" required>
+      </div>
+      <button class="btn" type="submit" style="width:100%">Entrar</button>
+      <p id="login-error" class="hidden" style="color:#fca5a5;margin-top:12px"></p>
+    </form>
+  </div>
+
+  <div id="app" class="app hidden">
+    <header class="top">
+      <div class="brand">
+        <div class="logo">IA</div>
+        <div>
+          <h1>INSE AI · Panel de control</h1>
+          <small id="bot-subtitle">Cargando estado…</small>
+        </div>
+      </div>
+      <div class="status-bar">
+        <span class="pill"><span id="conn-dot" class="dot"></span><span id="conn-text">Desconectado</span></span>
+        <span class="pill" id="uptime-pill">⏱ —</span>
+        <button class="btn warn sm" id="btn-pause">Pausar</button>
+        <button class="btn ghost sm" id="btn-reconnect">Reconectar</button>
+        <button class="btn ghost sm" id="btn-logout">Salir</button>
+      </div>
+    </header>
+
+    <nav class="tabs" id="tabs">
+      <button data-tab="overview" class="active">Resumen</button>
+      <button data-tab="config">Configuración</button>
+      <button data-tab="providers">Proveedores</button>
+      <button data-tab="signals">Aprendizaje</button>
+      <button data-tab="interactions">Interacciones</button>
+      <button data-tab="logs">Registros</button>
+    </nav>
+
+    <main>
+      <!-- Resumen -->
+      <section data-panel="overview">
+        <div class="grid cards" id="metrics" style="margin-bottom:16px"></div>
+        <div class="two-col">
+          <div class="card">
+            <h2>Estado de la conexión</h2>
+            <div id="connection-detail" class="muted">—</div>
+          </div>
+          <div class="card" id="qr-card">
+            <h2>Vinculación de WhatsApp</h2>
+            <div class="qr-box" id="qr-box"><span class="muted">Sin QR pendiente.</span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Configuración -->
+      <section data-panel="config" class="hidden">
+        <div class="toolbar">
+          <span class="muted">Los cambios se guardan en <code>.env</code> y se aplican en caliente cuando corresponde.</span>
+          <button class="btn ghost sm" id="btn-reload-config">Recargar</button>
+        </div>
+        <div id="config-form"></div>
+        <div class="config-actions">
+          <button class="btn ghost" id="btn-config-reset">Descartar cambios</button>
+          <button class="btn" id="btn-config-save">Guardar cambios</button>
+        </div>
+      </section>
+
+      <!-- Proveedores -->
+      <section data-panel="providers" class="hidden">
+        <div class="card">
+          <div class="toolbar">
+            <h2 style="margin:0">Proveedores</h2>
+            <div class="row-actions">
+              <button class="btn ghost sm" data-prov-filter="all">Todos</button>
+              <button class="btn ghost sm" data-prov-filter="pending">Pendientes</button>
+              <button class="btn ghost sm" data-prov-filter="active">Activos</button>
+              <button class="btn ghost sm" data-prov-filter="rejected">Rechazados</button>
+              <button class="btn ghost sm" id="btn-refresh-providers">Actualizar</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>ID</th><th>Proveedor</th><th>Categoría</th><th>Región</th><th>Estado</th><th>Acciones</th></tr></thead>
+            <tbody id="providers-body"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- Aprendizaje -->
+      <section data-panel="signals" class="hidden">
+        <div class="card">
+          <div class="toolbar">
+            <h2 style="margin:0">Aprendizaje implícito</h2>
+            <div class="row-actions">
+              <button class="btn ghost sm" id="btn-refresh-signals">Actualizar</button>
+              <button class="btn danger sm" id="btn-clear-signals">Limpiar aprendizaje</button>
+            </div>
+          </div>
+          <p class="muted" style="margin-top:0">Señales que el bot acumula según cómo reaccionan los usuarios: <code>must_respond</code> (insistencia), <code>wait_for_human</code> (un humano respondió antes) y <code>suppress</code> (rechazo a una intervención).</p>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Patrón</th><th>Señal</th><th>Peso</th><th>Veces</th><th>Actualizado</th></tr></thead>
+            <tbody id="signals-body"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- Interacciones -->
+      <section data-panel="interactions" class="hidden">
+        <div class="card">
+          <div class="toolbar">
+            <h2 style="margin:0">Últimas interacciones</h2>
+            <button class="btn ghost sm" id="btn-refresh-interactions">Actualizar</button>
+          </div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>#</th><th>Fecha</th><th>Canal</th><th>Usuario</th><th>Mensaje</th><th>Respuesta</th><th>Tema</th><th>Feedback</th></tr></thead>
+            <tbody id="interactions-body"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- Registros -->
+      <section data-panel="logs" class="hidden">
+        <div class="card">
+          <div class="toolbar">
+            <h2 style="margin:0">Registros del bot</h2>
+            <div class="row-actions">
+              <label class="switch"><input type="checkbox" id="logs-autorefresh" checked> Auto-actualizar</label>
+              <button class="btn ghost sm" id="btn-refresh-logs">Actualizar</button>
+            </div>
+          </div>
+          <pre class="logs" id="logs-view"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+  const state = {
+    token: localStorage.getItem('inse_panel_token') || '',
+    status: null,
+    configItems: [],
+    configOriginal: {},
+    providers: [],
+    providerFilter: 'all',
+    signals: [],
+    interactions: [],
+    logs: [],
+    tab: 'overview',
+    refreshTimer: null
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function escapeHtml(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function truncate(s, n) {
+    const str = String(s == null ? '' : s);
+    return str.length > n ? str.slice(0, n - 1) + '…' : str;
+  }
+  function formatTime(ts) {
+    if (!ts) return '—';
+    const d = typeof ts === 'number' ? new Date(ts) : new Date(String(ts).replace(' ', 'T') + (String(ts).includes('Z') ? '' : 'Z'));
+    if (isNaN(d.getTime())) return String(ts);
+    return d.toLocaleString('es-CL', { dateStyle: 'short', timeStyle: 'medium' });
+  }
+  function formatUptime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    if (d) return d + 'd ' + h + 'h ' + m + 'm';
+    if (h) return h + 'h ' + m + 'm';
+    if (m) return m + 'm ' + r + 's';
+    return r + 's';
+  }
+
+  let toastTimer = null;
+  function toast(msg, isError) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (isError ? ' error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = 'toast'; }, 3200);
+  }
+
+  async function api(path, options) {
+    const opts = Object.assign({ method: 'GET' }, options || {});
+    const headers = { Authorization: 'Bearer ' + state.token };
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.body);
+    }
+    opts.headers = Object.assign(headers, opts.headers || {});
+    const res = await fetch(path, opts);
+    let data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (res.status === 401) {
+      const err = new Error((data && data.error) || 'No autorizado');
+      err.unauthorized = true;
+      throw err;
+    }
+    if (!res.ok || (data && data.ok === false)) {
+      throw new Error((data && data.error) || ('Error HTTP ' + res.status));
+    }
+    return data;
+  }
+
+  function showLogin(errorMsg) {
+    $('#login').classList.remove('hidden');
+    $('#app').classList.add('hidden');
+    if (state.refreshTimer) { clearInterval(state.refreshTimer); state.refreshTimer = null; }
+    if (errorMsg) {
+      const el = $('#login-error');
+      el.textContent = errorMsg;
+      el.classList.remove('hidden');
+    }
+  }
+
+  function showApp() {
+    $('#login').classList.add('hidden');
+    $('#app').classList.remove('hidden');
+    if (!state.refreshTimer) state.refreshTimer = setInterval(() => { refreshStatus().catch(() => {}); }, 4000);
+  }
+
+  // ------------------------------ Resumen ------------------------------
+
+  function renderStatus() {
+    const s = state.status;
+    if (!s) return;
+    const b = s.bot || {};
+    const connStates = {
+      open: { text: 'Conectado', cls: 'ok' },
+      qr: { text: 'Esperando QR', cls: 'warn' },
+      connecting: { text: 'Conectando…', cls: 'warn' },
+      starting: { text: 'Iniciando…', cls: 'warn' },
+      closed: { text: 'Desconectado', cls: 'bad' },
+      unknown: { text: 'Desconocido', cls: '' }
+    };
+    const cs = connStates[b.state] || { text: b.state || '—', cls: '' };
+    $('#conn-dot').className = 'dot ' + cs.cls;
+    $('#conn-text').textContent = b.paused ? cs.text + ' · En pausa' : cs.text;
+    $('#uptime-pill').textContent = '⏱ ' + formatUptime(b.uptimeSec);
+    $('#bot-subtitle').textContent = (b.botName || 'INSE AI') + (b.botJids && b.botJids.length ? ' · ' + b.botJids.join(', ') : ' · sin sesión vinculada');
+    const pauseBtn = $('#btn-pause');
+    pauseBtn.textContent = b.paused ? 'Reanudar' : 'Pausar';
+    pauseBtn.className = 'btn sm ' + (b.paused ? 'good' : 'warn');
+
+    // Métricas
+    const st = s.stats || {};
+    const metrics = [
+      { label: 'Interacciones', value: st.interactions || 0 },
+      { label: 'Conocimiento validado', value: st.validatedKnowledge || 0 },
+      { label: 'Proveedores', value: st.providers || 0, extra: (s.pendingProviders || 0) + ' pendientes' },
+      { label: 'Usuarios con reputación', value: st.users || 0 },
+      { label: 'Señales aprendidas', value: st.intentSignals || 0 },
+      { label: 'IA configurada', value: s.config && s.config.geminiConfigured ? 'Sí' : 'No' }
+    ];
+    $('#metrics').innerHTML = metrics.map((m) =>
+      '<div class="card"><div class="metric">' + escapeHtml(m.value) + '</div><div class="label">' + escapeHtml(m.label) + (m.extra ? ' · ' + escapeHtml(m.extra) : '') + '</div></div>'
+    ).join('');
+
+    const detail = [];
+    detail.push('<div style="margin-bottom:8px"><span class="muted">Estado:</span> ' + escapeHtml(b.state || '—') + (b.paused ? ' <span class="badge warn">En pausa</span>' : '') + '</div>');
+    detail.push('<div style="margin-bottom:8px"><span class="muted">JIDs del bot:</span> ' + (b.botJids && b.botJids.length ? escapeHtml(b.botJids.join(', ')) : '—') + '</div>');
+    detail.push('<div style="margin-bottom:8px"><span class="muted">Conectado desde:</span> ' + escapeHtml(b.connectedAt ? formatTime(b.connectedAt) : '—') + '</div>');
+    detail.push('<div style="margin-bottom:8px"><span class="muted">Modo en grupos:</span> ' + escapeHtml((s.config && s.config.groupReplyMode) || '—') + '</div>');
+    detail.push('<div><span class="muted">Modelo:</span> ' + escapeHtml((s.config && s.config.model) || '—') + ' · Node ' + escapeHtml((s.config && s.config.node) || '—') + '</div>');
+    $('#connection-detail').innerHTML = detail.join('');
+
+    // QR
+    const qrBox = $('#qr-box');
+    if (s.qr) {
+      if (String(s.qr).startsWith('data:image')) {
+        qrBox.innerHTML = '<img alt="QR de WhatsApp" src="' + s.qr + '"><div class="muted">Escanea con WhatsApp → Dispositivos vinculados.</div>';
+      } else {
+        qrBox.innerHTML = '<pre class="logs" style="width:100%">' + escapeHtml(s.qr) + '</pre>';
+      }
+    } else {
+      qrBox.innerHTML = '<span class="muted">Sin QR pendiente: ' + (b.state === 'open' ? 'sesión conectada.' : 'conecta o reconecta para generar uno.') + '</span>';
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      state.status = await api('/api/status');
+      renderStatus();
+    } catch (err) {
+      if (err.unauthorized) showLogin('Tu token no es válido o expiró.');
+      else throw err;
+    }
+  }
+
+  // ------------------------------ Configuración ------------------------------
+
+  function renderConfig() {
+    const items = state.configItems;
+    if (!items.length) { $('#config-form').innerHTML = '<div class="card muted">Sin configuración disponible.</div>'; return; }
+    state.configOriginal = {};
+    const groups = {};
+    for (const item of items) {
+      state.configOriginal[item.key] = item.type === 'bool' ? item.value === '1' : item.value;
+      if (!groups[item.group]) groups[item.group] = [];
+      groups[item.group].push(item);
+    }
+    const html = Object.keys(groups).map((group) => {
+      const fields = groups[group].map((item) => {
+        const id = 'cfg-' + item.key;
+        let input = '';
+        if (item.type === 'bool') {
+          input = '<label class="switch"><input type="checkbox" id="' + id + '" data-key="' + item.key + '" data-type="bool"' + (item.value === '1' ? ' checked' : '') + '> Activado</label>';
+        } else if (item.type === 'select') {
+          const opts = (item.options || []).map((o) => '<option value="' + escapeHtml(o) + '"' + (String(item.value) === String(o) ? ' selected' : '') + '>' + escapeHtml(o === '' ? '(usar valor por tarea)' : o) + '</option>').join('');
+          input = '<select id="' + id + '" data-key="' + item.key + '" data-type="select">' + opts + '</select>';
+        } else if (item.type === 'number') {
+          input = '<input type="number" id="' + id + '" data-key="' + item.key + '" data-type="number" value="' + escapeHtml(item.value) + '"' +
+            (item.min !== undefined ? ' min="' + item.min + '"' : '') + (item.max !== undefined ? ' max="' + item.max + '"' : '') + (item.step !== undefined ? ' step="' + item.step + '"' : '') + '>';
+        } else if (item.type === 'secret') {
+          input = '<input type="password" id="' + id + '" data-key="' + item.key + '" data-type="secret" autocomplete="off" placeholder="' + (item.configured ? 'Configurada — déjala en blanco para no cambiar' : 'Sin configurar') + '">';
+        } else {
+          input = '<input type="text" id="' + id + '" data-key="' + item.key + '" data-type="' + item.type + '" value="' + escapeHtml(item.value) + '">';
+        }
+        return '<div class="config-item">' +
+          '<div class="ci-head"><label for="' + id + '">' + escapeHtml(item.label) + '</label><span class="key">' + escapeHtml(item.key) + '</span></div>' +
+          input +
+          (item.help ? '<div class="help">' + escapeHtml(item.help) + '</div>' : '') +
+          (item.type === 'secret' ? '<div class="help">' + (item.configured ? '<span class="badge good">Configurada</span>' : '<span class="badge warn">Sin configurar</span>') + '</div>' : '') +
+          '</div>';
+      }).join('');
+      return '<div class="config-group"><h3>' + escapeHtml(group) + '</h3><div class="config-grid">' + fields + '</div></div>';
+    }).join('');
+    $('#config-form').innerHTML = html;
+  }
+
+  async function loadConfig() {
+    const data = await api('/api/config');
+    state.configItems = data.items || [];
+    renderConfig();
+  }
+
+  async function saveConfig() {
+    const updates = {};
+    $$('#config-form [data-key]').forEach((el) => {
+      const key = el.dataset.key;
+      const type = el.dataset.type;
+      if (type === 'bool') {
+        const val = el.checked ? '1' : '0';
+        if (val !== (state.configOriginal[key] ? '1' : '0')) updates[key] = val;
+      } else {
+        const val = el.value;
+        if (type === 'secret') {
+          if (val) updates[key] = val;
+        } else if (String(val) !== String(state.configOriginal[key])) {
+          updates[key] = val;
+        }
+      }
+    });
+    if (!Object.keys(updates).length) { toast('No hay cambios para guardar.'); return; }
+    try {
+      const data = await api('/api/config', { method: 'PUT', body: { updates } });
+      state.configItems = data.items || [];
+      renderConfig();
+      toast('Configuración guardada (' + (data.applied || Object.keys(updates)).length + ' cambios).');
+      await refreshStatus().catch(() => {});
+    } catch (err) {
+      toast('No se pudo guardar: ' + err.message, true);
+    }
+  }
+
+  // ------------------------------ Proveedores ------------------------------
+
+  function renderProviders() {
+    const list = state.providers.filter((p) => {
+      if (state.providerFilter === 'all') return true;
+      if (state.providerFilter === 'pending') return !p.is_pro && p.status !== 'rejected';
+      if (state.providerFilter === 'active') return p.is_pro && p.status === 'active';
+      if (state.providerFilter === 'rejected') return p.status === 'rejected';
+      return true;
+    });
+    if (!list.length) {
+      $('#providers-body').innerHTML = '<tr><td colspan="6" class="muted">Sin proveedores para este filtro.</td></tr>';
+      return;
+    }
+    $('#providers-body').innerHTML = list.map((p) => {
+      const isRejected = p.status === 'rejected';
+      const badge = p.is_pro && p.status === 'active'
+        ? '<span class="badge good">Pro</span>'
+        : isRejected ? '<span class="badge bad">Rechazado</span>'
+        : '<span class="badge warn">Pendiente</span>';
+      return '<tr>' +
+        '<td>#' + escapeHtml(p.id) + '</td>' +
+        '<td><strong>' + escapeHtml(p.company || p.name) + '</strong>' + (p.company && p.name && p.company !== p.name ? '<div class="muted">' + escapeHtml(p.name) + '</div>' : '') + (p.phone ? '<div class="muted">' + escapeHtml(p.phone) + '</div>' : '') + '</td>' +
+        '<td>' + escapeHtml(p.category || '—') + (p.specialization ? '<div class="muted">' + escapeHtml(p.specialization) + '</div>' : '') + '</td>' +
+        '<td>' + escapeHtml(p.region || '—') + (p.comuna ? '<div class="muted">' + escapeHtml(p.comuna) + '</div>' : '') + '</td>' +
+        '<td>' + badge + '</td>' +
+        '<td><div class="row-actions">' +
+          (p.is_pro && p.status === 'active' ? '' : '<button class="btn good sm" data-prov-action="approve" data-id="' + p.id + '">Aprobar Pro</button>') +
+          (isRejected ? '' : '<button class="btn danger sm" data-prov-action="reject" data-id="' + p.id + '">Rechazar</button>') +
+        '</div></td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  async function loadProviders() {
+    const data = await api('/api/providers');
+    state.providers = data.providers || [];
+    renderProviders();
+  }
+
+  async function providerAction(id, action) {
+    try {
+      await api('/api/providers/' + id + '/' + action, { method: 'POST', body: {} });
+      toast(action === 'approve' ? 'Proveedor aprobado como Pro.' : 'Proveedor rechazado.');
+      await loadProviders();
+      await refreshStatus().catch(() => {});
+    } catch (err) {
+      toast('Error: ' + err.message, true);
+    }
+  }
+
+  // ------------------------------ Aprendizaje ------------------------------
+
+  const SIGNAL_LABELS = { must_respond: ['Responder', 'good'], wait_for_human: ['Esperar humano', 'info'], suppress: ['No intervenir', 'bad'] };
+
+  function renderSignals() {
+    if (!state.signals.length) {
+      $('#signals-body').innerHTML = '<tr><td colspan="5" class="muted">Sin señales aprendidas todavía.</td></tr>';
+      return;
+    }
+    $('#signals-body').innerHTML = state.signals.map((r) => {
+      const meta = SIGNAL_LABELS[r.signal] || [r.signal, ''];
+      return '<tr>' +
+        '<td><code>' + escapeHtml(r.pattern) + '</code></td>' +
+        '<td><span class="badge ' + meta[1] + '">' + escapeHtml(meta[0]) + '</span> <span class="muted">' + escapeHtml(r.signal) + '</span></td>' +
+        '<td>' + escapeHtml(Number(r.weight).toFixed(2)) + '</td>' +
+        '<td>' + escapeHtml(r.hits) + '</td>' +
+        '<td class="muted">' + escapeHtml(formatTime(r.updated_at)) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  async function loadSignals() {
+    const data = await api('/api/signals');
+    state.signals = data.signals || [];
+    renderSignals();
+  }
+
+  // ------------------------------ Interacciones ------------------------------
+
+  function renderInteractions() {
+    if (!state.interactions.length) {
+      $('#interactions-body').innerHTML = '<tr><td colspan="8" class="muted">Sin interacciones registradas.</td></tr>';
+      return;
+    }
+    $('#interactions-body').innerHTML = state.interactions.map((i) => {
+      const fb = i.feedback === 'like' ? '<span class="badge good">👍</span>' : i.feedback === 'dislike' ? '<span class="badge bad">👎</span>' : '';
+      return '<tr>' +
+        '<td>#' + escapeHtml(i.id) + '</td>' +
+        '<td class="muted">' + escapeHtml(formatTime(i.created_at)) + '</td>' +
+        '<td>' + escapeHtml(i.chat_type || '—') + '</td>' +
+        '<td>' + escapeHtml(truncate(i.user_name || i.user_id || '—', 22)) + '</td>' +
+        '<td>' + escapeHtml(truncate(i.message, 90)) + '</td>' +
+        '<td>' + escapeHtml(truncate(i.response || '', 110)) + '</td>' +
+        '<td><span class="badge">' + escapeHtml(i.topic || '—') + '</span></td>' +
+        '<td>' + fb + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  async function loadInteractions() {
+    const data = await api('/api/interactions?limit=60');
+    state.interactions = data.interactions || [];
+    renderInteractions();
+  }
+
+  // ------------------------------ Registros ------------------------------
+
+  function renderLogs() {
+    if (!state.logs.length) { $('#logs-view').textContent = 'Sin registros todavía.'; return; }
+    const lines = state.logs.map((l) => {
+      const lvl = { 10: 'TRACE', 20: 'DEBUG', 30: 'INFO', 40: 'WARN', 50: 'ERROR', 60: 'FATAL' }[l.level] || String(l.level);
+      const time = new Date(l.ts).toLocaleTimeString('es-CL');
+      let extra = '';
+      if (l.extra && Object.keys(l.extra).length) {
+        try { extra = ' ' + JSON.stringify(l.extra); } catch (_) { extra = ''; }
+      }
+      return '<span class="log-line"><span class="lvl lvl-' + escapeHtml(l.level) + '">' + lvl + '</span>' + escapeHtml(time) + '  ' + escapeHtml(l.msg || '') + escapeHtml(extra) + '</span>';
+    });
+    const el = $('#logs-view');
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    el.innerHTML = lines.join('\n');
+    if (atBottom) el.scrollTop = el.scrollHeight;
+  }
+
+  async function loadLogs() {
+    const data = await api('/api/logs?limit=300');
+    state.logs = data.logs || [];
+    renderLogs();
+  }
+
+  // ------------------------------ Navegación ------------------------------
+
+  async function switchTab(tab) {
+    state.tab = tab;
+    $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    $$('[data-panel]').forEach((p) => p.classList.toggle('hidden', p.dataset.panel !== tab));
+    try {
+      if (tab === 'overview') await refreshStatus();
+      else if (tab === 'config') await loadConfig();
+      else if (tab === 'providers') await loadProviders();
+      else if (tab === 'signals') await loadSignals();
+      else if (tab === 'interactions') await loadInteractions();
+      else if (tab === 'logs') await loadLogs();
+    } catch (err) {
+      if (err.unauthorized) showLogin('Tu token no es válido o expiró.');
+      else toast('No se pudo cargar la sección: ' + err.message, true);
+    }
+  }
+
+  async function enterPanel() {
+    try {
+      await refreshStatus();
+      showApp();
+      await switchTab(state.tab);
+    } catch (err) {
+      if (err.unauthorized) showLogin('Token incorrecto.');
+      else toast('No se pudo conectar con el bot: ' + err.message, true);
+    }
+  }
+
+  function bindEvents() {
+    $('#login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const token = $('#token-input').value.trim();
+      if (!token) return;
+      state.token = token;
+      localStorage.setItem('inse_panel_token', token);
+      $('#login-error').classList.add('hidden');
+      await enterPanel();
+    });
+
+    $('#btn-logout').addEventListener('click', () => {
+      state.token = '';
+      localStorage.removeItem('inse_panel_token');
+      showLogin();
+    });
+
+    $('#tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tab]');
+      if (btn) switchTab(btn.dataset.tab);
+    });
+
+    $('#btn-pause').addEventListener('click', async () => {
+      const paused = state.status && state.status.bot && state.status.bot.paused;
+      try {
+        await api('/api/control', { method: 'POST', body: { action: paused ? 'resume' : 'pause' } });
+        toast(paused ? 'Bot reanudado.' : 'Bot pausado: no responderá mensajes.');
+        await refreshStatus();
+      } catch (err) { toast('Error: ' + err.message, true); }
+    });
+
+    $('#btn-reconnect').addEventListener('click', async () => {
+      const btn = $('#btn-reconnect');
+      btn.disabled = true;
+      btn.textContent = 'Reconectando…';
+      try {
+        await api('/api/control', { method: 'POST', body: { action: 'reconnect' } });
+        toast('Reconexión solicitada.');
+        await refreshStatus();
+      } catch (err) { toast('Error: ' + err.message, true); }
+      finally { btn.disabled = false; btn.textContent = 'Reconectar'; }
+    });
+
+    $('#btn-config-save').addEventListener('click', saveConfig);
+    $('#btn-config-reset').addEventListener('click', () => { renderConfig(); toast('Cambios descartados.'); });
+    $('#btn-reload-config').addEventListener('click', () => loadConfig().then(() => toast('Configuración recargada.')).catch((e) => toast(e.message, true)));
+
+    $('#providers-body').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-prov-action]');
+      if (btn) providerAction(btn.dataset.id, btn.dataset.provAction);
+    });
+    $$('[data-prov-filter]').forEach((b) => b.addEventListener('click', () => {
+      state.providerFilter = b.dataset.provFilter;
+      renderProviders();
+    }));
+    $('#btn-refresh-providers').addEventListener('click', () => loadProviders().then(() => toast('Proveedores actualizados.')).catch((e) => toast(e.message, true)));
+
+    $('#btn-refresh-signals').addEventListener('click', () => loadSignals().then(() => toast('Señales actualizadas.')).catch((e) => toast(e.message, true)));
+    $('#btn-clear-signals').addEventListener('click', async () => {
+      if (!confirm('¿Limpiar todo el aprendizaje implícito? El bot volverá a decidir solo con la heurística e IA.')) return;
+      try {
+        await api('/api/signals', { method: 'DELETE' });
+        toast('Aprendizaje limpiado.');
+        await loadSignals();
+        await refreshStatus().catch(() => {});
+      } catch (err) { toast('Error: ' + err.message, true); }
+    });
+
+    $('#btn-refresh-interactions').addEventListener('click', () => loadInteractions().then(() => toast('Interacciones actualizadas.')).catch((e) => toast(e.message, true)));
+    $('#btn-refresh-logs').addEventListener('click', () => loadLogs().catch((e) => toast(e.message, true)));
+
+    setInterval(() => {
+      if (state.tab === 'logs' && $('#logs-autorefresh').checked && state.token) loadLogs().catch(() => {});
+    }, 4000);
+  }
+
+  async function boot() {
+    bindEvents();
+    const params = new URLSearchParams(location.search);
+    const urlToken = params.get('token');
+    if (urlToken) {
+      state.token = urlToken;
+      localStorage.setItem('inse_panel_token', urlToken);
+      params.delete('token');
+      const qs = params.toString();
+      history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
+    }
+    if (state.token) await enterPanel();
+    else showLogin();
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
