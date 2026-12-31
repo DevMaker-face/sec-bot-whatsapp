@@ -1,0 +1,109 @@
+# INSE AI — Chatbot Agéntico para Instaladores SEC Chile
+
+Asistente de WhatsApp autónomo para comunidades de instaladores eléctricos chilenos.
+Responde consultas técnicas con enfoque normativo (Pliegos Técnicos RIC / SEC), modera
+grupos, hace matchmaking comercial y mantiene un directorio de proveedores verificados.
+
+## Funcionalidades
+
+- **Conexión WhatsApp (Baileys 7.x)** con sesión persistente en `sessions/`, QR en terminal,
+  caché de metadata de grupo, reenvío de mensajes propios (`getMessage`), backoff de
+  reconexión y soporte de direccionamiento LID.
+- **Anti-ban**: espaciado entre envíos con jitter por chat y global (`SEND_GAP_MS`,
+  `SEND_JITTER_MS`, `GLOBAL_SEND_GAP_MS`), además de la simulación de tipeo.
+- **Moderación activa**: borra enlaces externos y contactos (vcards) no autorizados en
+  grupos, avisa discretamente y escribe por DM al infractor ofreciéndole registrarse
+  como proveedor verificado.
+- **Onboarding por DM**: al añadir miembros al grupo envía bienvenida pública y una
+  entrevista breve (nombre, certificación SEC, región, especialidad).
+- **UX humana**: marca leído, presencia `composing`, retrasos dinámicos y respuestas
+  divididas en burbujas.
+- **Respuesta técnica (RAG)**: motor de inteligencia (default `gemini-3.6-flash`, con
+  modelo de respaldo ante 404), base de conocimiento local, abstención explícita
+  (`No especificado en la normativa actual.`) y blindaje anti prompt-injection con
+  identidad inmutable. En Gemini 3.x el determinismo se controla con
+  `thinking_level` (`LOW` para consultas técnicas, `MINIMAL` para clasificación);
+  en modelos 2.x se envía `temperature: 0.1`.
+- **Escalación a expertos** por reputación (Voltios de Comunidad).
+- **Matchmaking**: recomienda proveedores verificados por categoría/región; los
+  contactos se entregan **solo por mensaje privado**.
+- **Registro / negociación de proveedores** guiada por DM (`!registrar`).
+- **Gamificación**: reacciones 👍/👎 como feedback, Voltios, rangos y ranking.
+- **Investigación autónoma web**: si INSE AI no sabe y ningún humano responde en el
+  grupo en `RESEARCH_TIMEOUT_MS`, investiga en la web y envía el resultado por DM.
+- **Automejora**: las reacciones 👎 generan correcciones candidatas y avisan al owner.
+
+## Requisitos
+
+- Node.js **>= 22.13** (usa `node:sqlite` integrado sin flag experimental si `sqlite3` no está disponible).
+- Una clave de API de Gemini (`GEMINI_API_KEY`) para el motor de inteligencia.
+- WhatsApp con un número dedicado al bot.
+
+## Instalación
+
+```bash
+cd sec-bot-whatsapp
+npm install
+cp .env.example .env     # Windows: copy .env.example .env
+```
+
+Edita `.env` y completa al menos `GEMINI_API_KEY`, `OWNER_NUMBER` y `ADMIN_NUMBERS`.
+Todos los ajustes disponibles están en `.env.example`.
+
+## Ejecución
+
+```bash
+npm start
+```
+
+En el primer arranque se imprimirá un código QR en la terminal: escanéalo desde
+WhatsApp del número del bot (*Dispositivos vinculados → Vincular un dispositivo*).
+La sesión queda guardada en `sessions/`; en arranques siguientes no pide QR.
+Si la sesión vence o se cierra (logout), borra `sessions/` y vuelve a iniciar.
+
+## Comandos en WhatsApp
+
+| Comando | Descripción |
+| --- | --- |
+| `!menu` / `!ayuda` | Lista de comandos y ayuda. |
+| `!perfil` | Tu perfil profesional y reputación. |
+| `!voltios` / `!reputacion` | Tus Voltios, rango y puntaje de autoridad. |
+| `!rank` | Ranking de especialistas de la comunidad. |
+| `!proveedores [categoría] [región]` | Proveedores verificados (contactos solo por DM). |
+| `!registrar` | Registrar/actualizar tu ficha de proveedor por DM. |
+| `!aprobar <ID>` | *(admin)* Otorga el distintivo ⭐ Proveedor Pro. |
+| `!rechazar <ID>` | *(admin)* Retira un proveedor del directorio. |
+| `!pendientes` | *(admin)* Proveedores pendientes de verificación. |
+| `!estado` | *(admin)* Estadísticas del bot. |
+
+## Estructura del proyecto
+
+| Archivo | Rol |
+| --- | --- |
+| `index.js` | Orquestador Baileys: listeners, moderación, onboarding, flujos, comandos, investigación. |
+| `database.js` | Capa SQLite (backend `sqlite3` o `node:sqlite`): interacciones, conocimiento, proveedores, reputación, perfiles. |
+| `gemini.js` | Motor de inteligencia: RAG técnico, clasificación, matchmaking, investigación web, automejora. |
+| `security.js` | Prompt inmutable, anti-injection, control temático, moderación de enlaces, redacción de secretos. |
+| `test/smoke.js` | Pruebas de humo sin red ni WhatsApp (seguridad, base de datos, IA simulada, orquestador). |
+
+## Pruebas
+
+```bash
+npm test
+```
+
+Las pruebas usan un WhatsApp simulado y un cliente de IA simulado; no consumen créditos
+ni requieren `GEMINI_API_KEY`.
+
+## Solución de problemas
+
+- **No instala `sqlite3`** (p. ej. Windows ARM64 sin SDK): es una dependencia opcional;
+  el bot usa automáticamente `node:sqlite` de Node 22+.
+- **No responde consultas técnicas**: revisa que `GEMINI_API_KEY` sea válida en `.env`.
+- **Error 404 de modelo**: `GEMINI_MODEL` apunta a un modelo retirado; deja el default
+  (`gemini-3.6-flash`) o actualiza el valor (ver `.env.example`). El bot reintenta con
+  `GEMINI_FALLBACK_MODEL` automáticamente.
+- **Sube `npm` con Baileys 7**: es ESM-only; `index.js` lo carga con `import()` dinámico
+  desde CommonJS, no lo cambies a `require()`.
+- **No puede borrar mensajes en grupos**: haz administrador del grupo al número del bot.
+- **El QR no aparece**: revisa `LOG_LEVEL` y que `sessions/` sea escribible.

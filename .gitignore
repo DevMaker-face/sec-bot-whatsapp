@@ -1,0 +1,7 @@
+node_modules/
+sessions/
+sec_bot_memory.db
+sec_bot_memory.db-shm
+sec_bot_memory.db-wal
+.env
+*.log

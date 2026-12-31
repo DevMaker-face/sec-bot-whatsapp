@@ -1,0 +1,622 @@
+'use strict';
+
+/**
+ * gemini.js — Motor de inteligencia de INSE AI.
+ *
+ * Funciones core:
+ *  - RAG normativo RIC (askTechnical) con temperatura 0.1 y anti-alucinación.
+ *  - Clasificación de mensajes (classifyMessage) con fallback heurístico.
+ *  - Matchmaking comercial (matchmake).
+ *  - Negociación de proveedores (inferProviderFields).
+ *  - Investigación autónoma web (researchWeb) con búsqueda integrada.
+ *  - Automejora desde feedback (improveFromFeedback / suggestKnowledge).
+ *  - Utilidades de formato y división de mensajes para WhatsApp.
+ */
+
+require('dotenv').config();
+const security = require('./security');
+
+// Gemini 2.0 Flash fue apagado el 2026-06-01 (docs: deprecations). Reemplazo oficial: 3.6 Flash.
+const DEFAULT_MODEL = 'gemini-3.6-flash';
+// Si el modelo configurado no existe (404), se reintenta con este modelo vigente.
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+const CATEGORIES = ['emergencia', 'certificacion', 'solar', 'automatizacion', 'motores', 'proyectos', 'mantencion', 'materiales', 'instalacion', 'general'];
+
+let _client = null;
+let _sdk = null;
+
+function getApiKey() {
+  return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+}
+
+function getModel() {
+  return process.env.GEMINI_MODEL || DEFAULT_MODEL;
+}
+
+function getFallbackModel() {
+  return process.env.GEMINI_FALLBACK_MODEL || FALLBACK_MODEL;
+}
+
+/**
+ * Gemini 3.5 Flash-Lite / 3.6 Flash y posteriores ignoran temperature/topP.
+ * Solo los modelos legados (1.x / 2.x) usan sampling params.
+ */
+function isModernModel(model) {
+  return !/^gemini-(1|2)([.\-]|$)/i.test(String(model || ''));
+}
+
+function buildConfig({ system, temperature, maxOutputTokens, json, useSearch, thinkingLevel }, model) {
+  const config = { systemInstruction: system, maxOutputTokens };
+  if (isModernModel(model)) {
+    const level = thinkingLevel || process.env.GEMINI_THINKING_LEVEL || '';
+    if (level) config.thinkingConfig = { thinkingLevel: String(level).toUpperCase() };
+  } else {
+    config.temperature = temperature;
+  }
+  if (json) config.responseMimeType = 'application/json';
+  if (useSearch) config.tools = [{ googleSearch: {} }];
+  return config;
+}
+
+function isConfigured() {
+  return Boolean(getApiKey());
+}
+
+function aiError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function getClient() {
+  const apiKey = getApiKey();
+  if (!apiKey) return null;
+  if (!_client) {
+    if (!_sdk) {
+      // eslint-disable-next-line global-require
+      _sdk = require('@google/genai');
+    }
+    const { GoogleGenAI } = _sdk;
+    _client = new GoogleGenAI({ apiKey });
+  }
+  return _client;
+}
+
+function resetClientForTests() {
+  _client = null;
+}
+
+/** Permite inyectar un cliente falso en pruebas (sin red). */
+function setClientForTests(fakeClient) {
+  _client = fakeClient;
+}
+
+// ---------------------------------------------------------------------------
+// Llamada base al modelo
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function generate({
+  system,
+  contents,
+  temperature = 0.1,
+  maxOutputTokens = 1400,
+  useSearch = false,
+  json = false,
+  retries = 1,
+  thinkingLevel = null
+}) {
+  const ai = getClient();
+  if (!ai) throw aiError('INSE AI no tiene configurado su servicio de inteligencia.', 'AI_NOT_CONFIGURED');
+
+  const requestedModel = getModel();
+  let model = requestedModel;
+  let attemptsLeft = retries + 1;
+  let fallbackTried = false;
+  let lastErr = null;
+
+  while (attemptsLeft > 0) {
+    attemptsLeft--;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await ai.models.generateContent({
+        model,
+        contents,
+        config: buildConfig({ system, temperature, maxOutputTokens, json, useSearch, thinkingLevel }, model)
+      });
+      const text =
+        typeof res?.text === 'function' ? res.text() : typeof res?.text === 'string' ? res.text : '';
+      const groundingChunks = res?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      return { text: text || '', groundingChunks, model };
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      const modelMissing = /404|not[ _-]?found|no[t]? (?:found|exist)|unsupported|not supported|invalid model/i.test(msg);
+      if (modelMissing && !fallbackTried) {
+        const fb = getFallbackModel();
+        if (fb && fb !== model) {
+          model = fb;
+          fallbackTried = true;
+          attemptsLeft = Math.max(attemptsLeft, 1);
+          continue;
+        }
+      }
+      const retriable = /429|500|502|503|504|rate|quota|deadline|timeout|fetch failed|ECONNRESET|ETIMEDOUT/i.test(msg);
+      if (attemptsLeft > 0 && retriable) {
+        // eslint-disable-next-line no-await-in-loop
+        await sleep(1200 * (retries - attemptsLeft + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  throw aiError(`Fallo del servicio de inteligencia: ${String(lastErr?.message || lastErr).slice(0, 160)}`, 'AI_ERROR');
+}
+
+// ---------------------------------------------------------------------------
+// Utilidades de parseo
+// ---------------------------------------------------------------------------
+
+function extractJson(text) {
+  if (!text) return null;
+  let t = String(text).trim();
+  // Quitar cercas de código
+  t = t.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    return JSON.parse(t);
+  } catch (_) {
+    const start = t.indexOf('{');
+    const end = t.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(t.slice(start, end + 1));
+      } catch (_e) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+const NO_SPEC_REGEX = /no\s+(?:est[aá]\s+)?especificad[oa]\s+en\s+la\s+normativa\s+actual/i;
+
+function isNoSpecifiedAnswer(text) {
+  if (typeof text !== 'string') return false;
+  return NO_SPEC_REGEX.test(text) || /no\s+especificad[oa]\s+en\s+la\s+normativa/i.test(text);
+}
+
+// ---------------------------------------------------------------------------
+// Formato WhatsApp y división en burbujas
+// ---------------------------------------------------------------------------
+
+function formatForWhatsApp(text) {
+  if (typeof text !== 'string') return '';
+  let out = text.replace(/\r\n/g, '\n');
+
+  // Markdown -> formato WhatsApp
+  out = out.replace(/^#{1,6}\s*(.+)$/gm, '*$1*');
+  out = out.replace(/\*\*(.+?)\*\*/g, '*$1*');
+  out = out.replace(/__(.+?)__/g, '_$1_');
+  out = out.replace(/^\s*[-*]\s+/gm, '• ');
+  out = out.replace(/^\s*\d+\.\s+/gm, (m) => m.trim() + ' ');
+  // Enlaces markdown [texto](url) -> texto (url)
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1 ($2)');
+  // Quitar negritas triples residuales
+  out = out.replace(/\*{3,}/g, '*');
+  out = out.replace(/_{3,}/g, '_');
+
+  return out.trim();
+}
+
+/**
+ * Divide un texto largo en burbujas lógicas de hasta maxLen caracteres.
+ */
+function splitMessage(text, maxLen = 650) {
+  if (typeof text !== 'string') return [];
+  const clean = text.replace(/\r\n/g, '\n').trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+
+  const paragraphs = clean.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  const chunks = [];
+  let current = '';
+
+  const pushCurrent = () => {
+    if (current.trim()) chunks.push(current.trim());
+    current = '';
+  };
+
+  const addPart = (part) => {
+    if (!part) return;
+    if (part.length > maxLen) {
+      // Cortar por oraciones o por longitud
+      const sentences = part.match(/[^.!?…\n]+[.!?…\n]*\s*/g) || [part];
+      for (const s of sentences) {
+        if (s.length > maxLen) {
+          let rest = s;
+          while (rest.length > maxLen) {
+            let cut = rest.lastIndexOf(' ', maxLen);
+            if (cut < maxLen * 0.5) cut = maxLen;
+            const piece = rest.slice(0, cut).trim();
+            if (piece) {
+              if (current && (current + '\n' + piece).length > maxLen) pushCurrent();
+              if ((current ? current + '\n' : '').length + piece.length > maxLen) {
+                chunks.push(piece);
+              } else {
+                current = current ? current + '\n' + piece : piece;
+              }
+            }
+            rest = rest.slice(cut).trim();
+          }
+          if (rest) {
+            if (current && (current + '\n' + rest).length > maxLen) pushCurrent();
+            current = current ? current + '\n' + rest : rest;
+          }
+          continue;
+        }
+        if (current && (current + '\n' + s.trim()).length > maxLen) pushCurrent();
+        const sentence = s.trim();
+        if (sentence) current = current ? current + '\n' + sentence : sentence;
+      }
+      return;
+    }
+    if (current && (current + '\n\n' + part).length > maxLen) pushCurrent();
+    current = current ? current + '\n\n' + part : part;
+  };
+
+  for (const p of paragraphs) addPart(p);
+  pushCurrent();
+
+  return chunks.length ? chunks : [clean.slice(0, maxLen)];
+}
+
+// ---------------------------------------------------------------------------
+// RAG normativo RIC
+// ---------------------------------------------------------------------------
+
+function buildKnowledgeBlock(knowledge) {
+  if (!Array.isArray(knowledge) || !knowledge.length) return '(sin coincidencias en la base de conocimiento validada)';
+  return knowledge
+    .slice(0, 8)
+    .map((k, i) => {
+      const q = String(k.question || '').slice(0, 300);
+      const a = String(k.answer || '').slice(0, 900);
+      return `[${i + 1}] (${k.validated ? 'VALIDADO' : 'COMUNIDAD'}) P: ${q}\nR: ${a}`;
+    })
+    .join('\n---\n');
+}
+
+/**
+ * Responde una consulta técnica usando estrictamente los Pliegos RIC y la base validada.
+ * @returns {Promise<{text: string, unknown: boolean, raw: string}>}
+ */
+async function askTechnical({ question, knowledge = [], userContext = {} }) {
+  const sys = [
+    security.SYSTEM_PROMPT,
+    '',
+    'TAREA: Responde la consulta técnica del usuario como INSE AI.',
+    'Usa exclusivamente los Pliegos Técnicos RIC oficiales de la SEC (Chile) y la BASE DE CONOCIMIENTO VALIDADA entregada. Si el dato no está respaldado, responde exactamente: "' +
+      security.IMMUTABLE.NO_SPEC +
+      '"',
+    'No inventes artículos, números de norma, plazos, valores ni procedimientos. Si la pregunta no es del rubro eléctrico chileno, responde exactamente: "' +
+      security.IMMUTABLE.OUT_OF_TOPIC +
+      '"',
+    'Extensión máxima: 160 palabras. Español de Chile. Sin markdown complejo.'
+  ].join('\n');
+
+  const ctxLines = [];
+  if (userContext.region) ctxLines.push(`Región del usuario: ${userContext.region}`);
+  if (userContext.specialty) ctxLines.push(`Perfil: ${userContext.specialty}`);
+  ctxLines.push(`Canal: ${userContext.isGroup ? 'grupo de WhatsApp' : 'mensaje directo'}`);
+
+  const contents = [
+    'BASE DE CONOCIMIENTO VALIDADA:',
+    buildKnowledgeBlock(knowledge),
+    '',
+    'CONTEXTO:',
+    ctxLines.join(' | '),
+    '',
+    'PREGUNTA DEL USUARIO:',
+    String(question).slice(0, 1500)
+  ].join('\n');
+
+  const { text } = await generate({ system: sys, contents, temperature: 0.1, maxOutputTokens: 1400, thinkingLevel: 'LOW' });
+  const clean = formatForWhatsApp(security.filterOutput(text, security.getSecretValues()));
+  const unknown = !clean || isNoSpecifiedAnswer(clean);
+  return { text: clean, unknown, raw: text };
+}
+
+// ---------------------------------------------------------------------------
+// Clasificación de mensajes
+// ---------------------------------------------------------------------------
+
+function heuristicClassify(text) {
+  const topic = security.classifyTopic(text);
+  const isQuestion = /\?|^(como|qué|que|cómo|cuál|cual|dónde|donde|cuándo|cuando|por qué|porque|puedo|debo|se puede|es necesario|necesito)\b/i.test(text.trim());
+  const needsProvider = security.detectProviderRequest(text);
+  const offersService = security.detectProviderOffer(text);
+  let cls = 'other';
+  if (needsProvider) cls = 'commercial';
+  else if (!topic.allowed) cls = 'offtopic';
+  else if (/^\s*(hola|buenas|buenos días|buenos dias|buenas tardes|buenas noches|hey|saludos)\b/i.test(text) && text.length < 40) cls = 'greeting';
+  else if (topic.onScore > 0) cls = 'technical';
+  return {
+    topic: cls,
+    is_question: isQuestion,
+    needs_provider: needsProvider,
+    offers_service: offersService,
+    category: topic.category || 'general',
+    region: security.extractRegion(text),
+    source: 'heuristic'
+  };
+}
+
+async function classifyMessage(text) {
+  const fallback = heuristicClassify(text);
+  if (!isConfigured()) return fallback;
+
+  const sys = [
+    security.IDENTITY_PROMPT,
+    'Clasifica el mensaje de un grupo de WhatsApp de instaladores eléctricos de Chile.',
+    'Responde SOLO un JSON válido con esta forma:',
+    '{"topic":"technical|commercial|greeting|offtopic|other","is_question":true,"needs_provider":false,"offers_service":false,"category":"emergencia|certificacion|solar|automatizacion|motores|proyectos|mantencion|materiales|instalacion|general","region":"nombre de región de Chile o null"}',
+    '- needs_provider=true SOLO si el usuario pide recomendarle/contactar a un electricista, instalador o proveedor.',
+    '- offers_service=true SOLO si el usuario ofrece sus servicios eléctricos o quiere anunciarse.',
+    '- topic=offtopic si el mensaje no trata de electricidad, normativa SEC/RIC, instalaciones o rubro afín (política, deportes, farándula, etc.).'
+  ].join('\n');
+
+  try {
+    const { text: raw } = await generate({
+      system: sys,
+      contents: String(text).slice(0, 1200),
+      temperature: 0,
+      maxOutputTokens: 400,
+      json: true,
+      thinkingLevel: 'MINIMAL'
+    });
+    const parsed = extractJson(raw);
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    const category = CATEGORIES.includes(parsed.category) ? parsed.category : fallback.category;
+    return {
+      topic: ['technical', 'commercial', 'greeting', 'offtopic', 'other'].includes(parsed.topic) ? parsed.topic : fallback.topic,
+      is_question: Boolean(parsed.is_question),
+      needs_provider: Boolean(parsed.needs_provider) || fallback.needs_provider,
+      offers_service: Boolean(parsed.offers_service) || fallback.offers_service,
+      category,
+      region: security.extractRegion(parsed.region || '') || fallback.region,
+      source: 'ai'
+    };
+  } catch (err) {
+    return fallback;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Matchmaking comercial
+// ---------------------------------------------------------------------------
+
+/**
+ * Elige el proveedor más idóneo de la lista. Devuelve {providerId, reason} o null.
+ */
+async function matchmake({ query, category = null, region = null, providers = [] }) {
+  if (!Array.isArray(providers) || !providers.length) return null;
+  if (providers.length === 1) {
+    return { providerId: providers[0].id, reason: 'Es el proveedor verificado que mejor coincide con tu solicitud.' };
+  }
+
+  if (isConfigured()) {
+    try {
+      const list = providers
+        .slice(0, 12)
+        .map((p) => ({
+          id: p.id,
+          nombre: p.company || p.name,
+          contacto: p.name,
+          categoria: p.category,
+          region: p.region,
+          comuna: p.comuna,
+          especialidad: p.specialization,
+          certificacion: p.certification,
+          pro: Boolean(p.is_pro)
+        }));
+      const sys = [
+        security.IDENTITY_PROMPT,
+        'Eres el matchmaker comercial de INSE AI. Selecciona el proveedor más idóneo para la consulta.',
+        'Prioriza: coincidencia de región y comuna, categoría, especialidad, certificación SEC y estado Pro.',
+        'Responde SOLO JSON: {"providerId": <id numérico o null>, "reason": "explicación breve (máx 25 palabras)"}.'
+      ].join('\n');
+      const contents = `Consulta del usuario: ${String(query).slice(0, 600)}\nCategoría detectada: ${category || 'general'}\nRegión detectada: ${region || 'no indicada'}\nProveedores disponibles:\n${JSON.stringify(list)}`;
+      const { text } = await generate({ system: sys, contents, temperature: 0.1, maxOutputTokens: 400, json: true, thinkingLevel: 'MINIMAL' });
+      const parsed = extractJson(text);
+      if (parsed && parsed.providerId !== undefined && parsed.providerId !== null) {
+        const id = Number(parsed.providerId);
+        if (providers.some((p) => Number(p.id) === id)) {
+          return { providerId: id, reason: String(parsed.reason || '').slice(0, 180) || 'Mejor coincidencia según tu consulta.' };
+        }
+      }
+    } catch (_) {
+      // continúa con fallback
+    }
+  }
+
+  // Fallback determinista: coincidencia de región (3) y estado Pro (2)
+  const score = (p) => (p.is_pro ? 2 : 0) + (region && p.region === region ? 3 : 0);
+  const sorted = [...providers].sort((a, b) => score(b) - score(a));
+  return { providerId: sorted[0].id, reason: 'Es el proveedor verificado más compatible con tu solicitud.' };
+}
+
+// ---------------------------------------------------------------------------
+// Negociación comercial / registro de proveedores
+// ---------------------------------------------------------------------------
+
+function heuristicProviderFields(text) {
+  const clean = String(text || '').trim();
+  const norm = security.normalizeText(clean);
+  const category = security.detectCategory(clean);
+  let specialty = clean.length <= 80 ? clean : clean.slice(0, 78).trim();
+  if (category === 'general') {
+    if (/tablero|diferencial|automatico/.test(norm)) specialty = 'Tableros eléctricos';
+    else if (/empalme|acometida/.test(norm)) specialty = 'Empalmes y acometidas';
+    else if (/solar|fotovolta/.test(norm)) specialty = 'Energía solar';
+  }
+  const description = clean.length > 100 ? clean.slice(0, 240) : `Ofrece servicios de ${specialty || category} en la región indicada.`;
+  return { category: category === 'general' ? 'instalacion' : category, specialty: specialty || 'Instalaciones eléctricas', description };
+}
+
+/**
+ * Extrae categoría/especialidad/descripción desde la descripción libre del proveedor.
+ */
+async function inferProviderFields(text) {
+  const fallback = heuristicProviderFields(text);
+  if (!isConfigured()) return fallback;
+  try {
+    const sys = [
+      security.IDENTITY_PROMPT,
+      'Extrae los datos comerciales del texto de un proveedor de servicios eléctricos en Chile.',
+      'Categorías válidas: ' + CATEGORIES.join(', ') + '.',
+      'Responde SOLO JSON: {"category":"...","specialty":"máx 10 palabras","description":"resumen máx 35 palabras en tercera persona"}'
+    ].join('\n');
+    const { text: raw } = await generate({
+      system: sys,
+      contents: String(text).slice(0, 900),
+      temperature: 0.1,
+      maxOutputTokens: 400,
+      json: true,
+      thinkingLevel: 'MINIMAL'
+    });
+    const parsed = extractJson(raw);
+    if (!parsed) return fallback;
+    return {
+      category: CATEGORIES.includes(parsed.category) ? parsed.category : fallback.category,
+      specialty: String(parsed.specialty || fallback.specialty).slice(0, 90),
+      description: security.filterOutput(String(parsed.description || fallback.description), security.getSecretValues()).slice(0, 240)
+    };
+  } catch (_) {
+    return fallback;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Investigación autónoma web
+// ---------------------------------------------------------------------------
+
+function extractSourcesFromGrounding(groundingChunks, text) {
+  const sources = [];
+  const seen = new Set();
+  for (const chunk of groundingChunks || []) {
+    const uri = chunk?.web?.uri;
+    const title = chunk?.web?.title || '';
+    if (!uri) continue;
+    let cleanUri = String(uri).trim();
+    // Los redirects de grounding suelen ser válidos como enlace
+    if (!/^https?:\/\//i.test(cleanUri)) continue;
+    if (seen.has(cleanUri)) continue;
+    seen.add(cleanUri);
+    sources.push({ title: String(title).slice(0, 120), uri: cleanUri });
+    if (sources.length >= 5) break;
+  }
+  if (sources.length === 0) {
+    for (const url of security.extractUrls(text || '')) {
+      const full = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+      if (seen.has(full)) continue;
+      seen.add(full);
+      sources.push({ title: '', uri: full });
+      if (sources.length >= 5) break;
+    }
+  }
+  return sources;
+}
+
+/**
+ * Búsqueda autónoma en internet de manuales, fichas técnicas o normativa.
+ * @returns {Promise<{text: string, sources: {title:string, uri:string}[]}>}
+ */
+async function researchWeb({ question }) {
+  const sys = [
+    security.SYSTEM_PROMPT,
+    '',
+    'TAREA: Investiga en internet para ayudar a un instalador eléctrico chileno con la consulta que no pudo responderse solo con los Pliegos RIC.',
+    'Busca manuales, fichas técnicas, guías oficiales, normativa SEC o documentación de fabricantes que respondan la consulta.',
+    'Entrega un resumen práctico y breve (máximo 150 palabras, español de Chile) con los hallazgos concretos y menciona las fuentes.',
+    'Si no encuentras información confiable, dilo claramente sin inventar. No inventes URLs.'
+  ].join('\n');
+
+  const { text, groundingChunks } = await generate({
+    system: sys,
+    contents: String(question).slice(0, 1200),
+    temperature: 0.1,
+    maxOutputTokens: 1400,
+    useSearch: true,
+    thinkingLevel: 'LOW'
+  });
+  const clean = formatForWhatsApp(security.filterOutput(text, security.getSecretValues()));
+  const sources = extractSourcesFromGrounding(groundingChunks, clean);
+  return { text: clean, sources };
+}
+
+// ---------------------------------------------------------------------------
+// Automejora desde feedback
+// ---------------------------------------------------------------------------
+
+/**
+ * Propone una respuesta corregida a partir de un 👎 o genera una entrada canónica
+ * a partir de un 👍. Devuelve {question, answer, category} o null.
+ */
+async function improveFromFeedback({ question, answer, feedback = 'dislike', note = '' }) {
+  if (!isConfigured()) return null;
+  const positive = feedback === 'like';
+  const sys = [
+    security.SYSTEM_PROMPT,
+    '',
+    positive
+      ? 'TAREA: La comunidad aprobó esta respuesta con 👍. Redáctala como una entrada de conocimiento canónica, breve y reutilizable.'
+      : 'TAREA: La comunidad rechazó esta respuesta con 👎. Propón una respuesta corregida, breve y verificable según los Pliegos Técnicos RIC. Si no tienes certeza del dato correcto, usa exactamente "' +
+        security.IMMUTABLE.NO_SPEC +
+        '" y no inventes.',
+    'Responde SOLO JSON: {"question":"pregunta normalizada (máx 160 caracteres)","answer":"respuesta (máx 600 caracteres)","category":"' +
+      CATEGORIES.join('|') +
+      '"}',
+    'Si no es posible generar una entrada útil, responde {"question":null}.'
+  ].join('\n');
+  const contents = `Pregunta original: ${String(question || '').slice(0, 400)}\nRespuesta dada: ${String(answer || '').slice(0, 900)}\nFeedback: ${positive ? '👍 útil' : '👎 incorrecta o insuficiente'}\nComentario adicional: ${String(note || '').slice(0, 300)}`;
+  try {
+    const { text } = await generate({ system: sys, contents, temperature: 0.1, maxOutputTokens: 1000, json: true, thinkingLevel: 'LOW' });
+    const parsed = extractJson(text);
+    if (!parsed || !parsed.question || !parsed.answer) return null;
+    return {
+      question: String(parsed.question).slice(0, 240).trim(),
+      answer: security.filterOutput(String(parsed.answer).slice(0, 900).trim(), security.getSecretValues()),
+      category: CATEGORIES.includes(parsed.category) ? parsed.category : 'general'
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+module.exports = {
+  DEFAULT_MODEL,
+  FALLBACK_MODEL,
+  CATEGORIES,
+  isConfigured,
+  isModernModel,
+  getModel,
+  getFallbackModel,
+  getApiKey,
+  resetClientForTests,
+  setClientForTests,
+  generate,
+  askTechnical,
+  classifyMessage,
+  heuristicClassify,
+  matchmake,
+  inferProviderFields,
+  heuristicProviderFields,
+  researchWeb,
+  improveFromFeedback,
+  splitMessage,
+  formatForWhatsApp,
+  isNoSpecifiedAnswer,
+  extractJson
+};

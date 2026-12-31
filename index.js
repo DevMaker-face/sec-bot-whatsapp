@@ -1,0 +1,2354 @@
+'use strict';
+
+/**
+ * index.js — Orquestador de INSE AI (Chatbot Agéntico para Instaladores SEC Chile).
+ *
+ * Responsabilidades:
+ *  - Conexión y sesión persistente de WhatsApp vía Baileys (QR en terminal).
+ *  - Moderación activa anti-spam (enlaces externos y vcards) con aviso + DM.
+ *  - Onboarding automático de nuevos miembros (bienvenida + entrevista por DM).
+ *  - Respuesta técnica con RAG normativo (Pliegos RIC) y simulación humana (typing/delay/burbujas).
+ *  - Matchmaking comercial y entrega de contactos EXCLUSIVAMENTE por DM.
+ *  - Negociación/registro de proveedores por DM.
+ *  - Escalación inteligente a especialistas (tabla de reputación).
+ *  - Investigación autónoma web (manuales/fichas) cuando ningún humano responde en el grupo.
+ *  - Gamificación: reacciones 👍/👎, Voltios de Comunidad y rangos.
+ */
+
+require('dotenv').config();
+
+const fs = require('fs');
+const path = require('path');
+const pino = require('pino');
+const { Database, DEFAULT_DB_FILE } = require('./database');
+const gemini = require('./gemini');
+const security = require('./security');
+
+// Baileys 7.x es ESM-only: se carga con import() dinámico desde CommonJS (ver docs/migration/v7).
+let _baileysPromise = null;
+function loadBaileys() {
+  if (!_baileysPromise) {
+    _baileysPromise = import('@whiskeysockets/baileys').then((mod) => ({
+      makeWASocket: mod.makeWASocket || mod.default,
+      useMultiFileAuthState: mod.useMultiFileAuthState,
+      fetchLatestBaileysVersion: mod.fetchLatestBaileysVersion,
+      DisconnectReason: mod.DisconnectReason,
+      Browsers: mod.Browsers,
+      makeCacheableSignalKeyStore: mod.makeCacheableSignalKeyStore
+    }));
+  }
+  return _baileysPromise;
+}
+
+// ---------------------------------------------------------------------------
+// Configuración
+// ---------------------------------------------------------------------------
+
+function parseCsv(value) {
+  return String(value || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function onlyDigits(v) {
+  return String(v || '').replace(/\D/g, '');
+}
+
+function loadConfig(overrides = {}) {
+  const env = process.env;
+  const typingEnabled = env.DISABLE_TYPING_SIMULATION !== '1';
+  const cfg = {
+    botName: env.BOT_NAME || 'INSE AI',
+    sessionsDir: env.SESSIONS_DIR || path.join(__dirname, 'sessions'),
+    dbPath: env.DATABASE_PATH || DEFAULT_DB_FILE,
+    ownerNumbers: parseCsv(env.OWNER_NUMBER || env.ADMIN_NUMBERS).map(onlyDigits).filter(Boolean),
+    adminNumbers: [...new Set([...parseCsv(env.ADMIN_NUMBERS).map(onlyDigits), ...parseCsv(env.OWNER_NUMBER).map(onlyDigits)].filter(Boolean))],
+    allowedGroups: parseCsv(env.ALLOWED_GROUPS),
+    groupReplyAll: String(env.GROUP_REPLY_MODE || 'mention').toLowerCase() === 'all',
+    researchTimeoutMs: Math.max(15000, Number(env.RESEARCH_TIMEOUT_MS || 90000)),
+    bubbleMaxLen: Math.max(200, Number(env.BUBBLE_MAX_LEN || 650)),
+    maxBubbles: Math.max(1, Number(env.MAX_BUBBLES || 4)),
+    typing: {
+      enabled: typingEnabled,
+      minMs: Number(env.TYPING_MIN_MS || 700),
+      perCharMs: Number(env.TYPING_PER_CHAR_MS || 35),
+      maxMs: Number(env.TYPING_MAX_MS || 5000),
+      bubbleMaxMs: Number(env.TYPING_BUBBLE_MAX_MS || 2200)
+    },
+    // Anti-ban: separación mínima entre envíos con jitter (Baileys no limita el ritmo por sí solo)
+    pacing: {
+      enabled: typingEnabled,
+      chatGapMs: Math.max(0, Number(env.SEND_GAP_MS || 800)),
+      jitterMs: Math.max(0, Number(env.SEND_JITTER_MS || 500)),
+      globalGapMs: Math.max(0, Number(env.GLOBAL_SEND_GAP_MS || 250))
+    },
+    dmCooldownMs: Number(env.DM_COOLDOWN_MS || 24 * 60 * 60 * 1000),
+    welcomeDm: env.WELCOME_DM !== '0',
+    onboardingOnAdd: env.ONBOARDING_ON_ADD !== '0'
+  };
+  return { ...cfg, ...overrides };
+}
+
+// ---------------------------------------------------------------------------
+// Helpers puros (JIDs, contenido de mensajes)
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isGroupJid(jid) {
+  return typeof jid === 'string' && jid.endsWith('@g.us');
+}
+
+function isStatusBroadcast(jid) {
+  return typeof jid === 'string' && (jid === 'status@broadcast' || jid.endsWith('@newsletter'));
+}
+
+function normalizeJid(jid) {
+  if (!jid || typeof jid !== 'string') return '';
+  const [userPart, server] = jid.split('@');
+  if (!server) return jid;
+  const user = userPart.split(':')[0];
+  if (!user || !server) return jid;
+  return `${user}@${server}`;
+}
+
+function jidDigits(jid) {
+  if (!jid || typeof jid !== 'string') return '';
+  return onlyDigits(jid.split('@')[0].split(':')[0]);
+}
+
+function unwrapContent(message) {
+  let m = message;
+  let guard = 0;
+  while (m && guard++ < 6) {
+    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+    else if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
+    else if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
+    else if (m.viewOnceMessageV2Extension?.message) m = m.viewOnceMessageV2Extension.message;
+    else if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
+    else if (m.editedMessage?.message) m = m.editedMessage.message;
+    else break;
+  }
+  return m || null;
+}
+
+function getContextInfo(content) {
+  if (!content) return null;
+  const fields = [
+    'extendedTextMessage',
+    'imageMessage',
+    'videoMessage',
+    'documentMessage',
+    'audioMessage',
+    'stickerMessage',
+    'contactMessage',
+    'contactsArrayMessage',
+    'locationMessage'
+  ];
+  for (const f of fields) {
+    if (content[f] && content[f].contextInfo) return content[f].contextInfo;
+  }
+  return null;
+}
+
+function extractContent(content) {
+  const contextInfo = getContextInfo(content);
+  const base = { text: '', type: 'unknown', contextInfo };
+  if (!content) return base;
+
+  if (typeof content.conversation === 'string') {
+    return { ...base, text: content.conversation, type: 'text' };
+  }
+  if (content.extendedTextMessage) {
+    return { ...base, text: content.extendedTextMessage.text || '', type: 'text' };
+  }
+  if (content.imageMessage) {
+    return { ...base, text: content.imageMessage.caption || '', type: 'image', mimetype: content.imageMessage.mimetype };
+  }
+  if (content.videoMessage) {
+    return { ...base, text: content.videoMessage.caption || '', type: 'video', mimetype: content.videoMessage.mimetype };
+  }
+  if (content.documentMessage) {
+    return {
+      ...base,
+      text: content.documentMessage.caption || '',
+      type: 'document',
+      fileName: content.documentMessage.fileName || '',
+      mimetype: content.documentMessage.mimetype
+    };
+  }
+  if (content.audioMessage) return { ...base, type: 'audio' };
+  if (content.stickerMessage) return { ...base, type: 'sticker' };
+  if (content.contactMessage || content.contactsArrayMessage) {
+    const name =
+      content.contactMessage?.displayName ||
+      content.contactsArrayMessage?.contacts?.[0]?.displayName ||
+      'contacto';
+    return { ...base, type: 'vcard', text: name };
+  }
+  if (content.locationMessage || content.liveLocationMessage) {
+    return { ...base, type: 'location', text: content.locationMessage?.name || '' };
+  }
+  if (content.reactionMessage) {
+    return {
+      ...base,
+      type: 'reaction',
+      reactionKey: content.reactionMessage.key || null,
+      reactionText: content.reactionMessage.text || ''
+    };
+  }
+  if (content.protocolMessage || content.senderKeyDistributionMessage) {
+    return { ...base, type: 'protocol' };
+  }
+  return base;
+}
+
+const POSITIVE_REACTIONS = ['👍', '❤️', '❤', '🙏', '💪', '✅', '🔥', '👏', '😍', '🤝', '💯', '👌'];
+const NEGATIVE_REACTIONS = ['👎', '❌', '😡', '🤬', '💩'];
+
+const GREETING_REGEX = /^\s*(hola|holi|buenas|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|hey|saludos|qu[eé]\s+tal)[\s!.,😊👋🙌]*$/i;
+const THANKS_REGEX = /^\s*(gracias|muchas\s+gracias|se\s+agradece|thanks|ok\s+gracias|vale\s+gracias)[\s!.,🙏😊]*$/i;
+
+// Respuestas cortas normalizadas (sin tildes ni mayúsculas) para los flujos guiados
+function normAnswer(text) {
+  return security
+    .normalizeText(String(text || ''))
+    .replace(/[¡!¿?.,;:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isYes(text) {
+  return /^(si|sip|sii|dale|ok|okay|claro|quiero|yes|de acuerdo|por supuesto|obvio|confirmo|confirmar|correcto|exacto)\b/.test(normAnswer(text));
+}
+
+function isNo(text) {
+  return /^(no|nop|nel|paso|negativo)\b/.test(normAnswer(text));
+}
+
+function isCancel(text) {
+  return /^(cancelar|salir|detener|parar|abortar|cancel)$/.test(normAnswer(text));
+}
+
+function helpText(botName = 'INSE AI') {
+  return [
+    `🤖 *${botName}* — Asistente para instaladores eléctricos SEC (Chile)`,
+    '',
+    'Pregúntame directamente sobre instalaciones eléctricas y normativa SEC/RIC. En grupos, etiquétame o responde a mis mensajes.',
+    '',
+    '*Comandos:*',
+    '• !menu — esta ayuda',
+    '• !proveedores [categoría] [región] — te envío contactos verificados por DM',
+    '• !registrar — registrar tus servicios como proveedor verificado',
+    '• !perfil — ver tu perfil profesional',
+    '• !voltios — tu reputación y rangos',
+    '• !rank — ranking de especialistas',
+    '',
+    'Categorías: emergencia, certificacion, solar, automatizacion, motores, proyectos, mantencion, materiales, instalacion.',
+    '',
+    '⚠️ En los grupos no se permiten enlaces externos ni contactos personales. Para promocionarte, regístrate como proveedor.'
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Bot
+// ---------------------------------------------------------------------------
+
+class InseBot {
+  constructor({ db, config, logger }) {
+    this.db = db;
+    this.config = config;
+    this.logger = logger || pino({ level: 'info' });
+    this.sock = null;
+    this.botJids = new Set();
+    this.metadataCache = new Map(); // groupJid -> { data, ts }
+    this.pendingResearch = new Map(); // `${chatId}:${msgId}` -> entry
+    this.recentAuthors = new Map(); // `${chatId}:${msgId}` -> { userId, name, chatId, ts }
+    this.processed = new Map(); // msgId -> ts
+    this.reactionSeen = new Map(); // `${chatId}:${targetId}:${reactorId}:${emoji}` -> ts
+    this.dmCooldown = new Map(); // userId -> ts
+    this.dailyAwards = new Map(); // userId -> { date, count }
+    this.recentJoins = new Map(); // chatId -> [{ userId, ts, awarded }]
+    this.reactionPointsSeen = new Map(); // `${chatId}:${targetId}:${reactorId}` -> ts
+    this.lidToPhone = new Map(); // lidJid -> phoneJid
+    this.sentMessages = new Map(); // messageId -> { key, message, ts } (para getMessage / retry receipts)
+    this.sendQueue = Promise.resolve();
+    this.lastSendAt = 0;
+    this.lastChatSendAt = new Map(); // chatId -> ts
+    this.pruneTimer = null;
+    this.reconnectTimer = null;
+    this.reconnectAttempt = 0;
+    this.stopped = false;
+  }
+
+  // ------------------------- Sesión WhatsApp -------------------------
+
+  async start() {
+    if (!this.db.ready) await this.db.init();
+    this.pruneTimer = setInterval(() => this.pruneCaches(), 60 * 1000);
+    if (this.pruneTimer.unref) this.pruneTimer.unref();
+    await this.connect();
+  }
+
+  async connect() {
+    const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, Browsers, makeCacheableSignalKeyStore } =
+      await loadBaileys();
+    const { state, saveCreds } = await useMultiFileAuthState(this.config.sessionsDir);
+    let version;
+    try {
+      const info = await fetchLatestBaileysVersion();
+      version = info.version;
+    } catch (_) {
+      version = undefined;
+    }
+
+    const waLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
+    const keys =
+      typeof makeCacheableSignalKeyStore === 'function' ? makeCacheableSignalKeyStore(state.keys, waLogger) : state.keys;
+
+    const sock = makeWASocket({
+      version,
+      logger: waLogger,
+      auth: { creds: state.creds, keys },
+      browser: Browsers?.ubuntu ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '120.0.0'],
+      syncFullHistory: false,
+      generateHighQualityLinkPreview: false,
+      markOnlineOnConnect: false,
+      // Recomendado en producción por Baileys: reenvío de mensajes (retry receipts) y caché de metadata de grupo
+      getMessage: async (key) => this.getMessageForRetry(key),
+      cachedGroupMetadata: async (jid) => this.cachedGroupMetadataFor(jid)
+    });
+    this.sock = sock;
+
+    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('connection.update', (update) => {
+      this.onConnectionUpdate(update).catch((err) => this.logger.error({ err: err?.message }, 'Error en connection.update'));
+    });
+    sock.ev.on('messages.upsert', (upsert) => {
+      this.onMessagesUpsert(upsert).catch((err) => this.logger.error({ err: err?.stack || err }, 'Error en messages.upsert'));
+    });
+    sock.ev.on('messages.reaction', (reactions) => {
+      this.onReactions(reactions).catch((err) => this.logger.error({ err: err?.message }, 'Error en messages.reaction'));
+    });
+    sock.ev.on('groups.update', (updates) => {
+      for (const update of updates || []) {
+        if (update?.id) this.metadataCache.delete(update.id);
+      }
+    });
+    sock.ev.on('group-participants.update', (update) => {
+      this.onGroupParticipantsUpdate(update).catch((err) =>
+        this.logger.error({ err: err?.stack || err }, 'Error en group-participants.update')
+      );
+    });
+  }
+
+  async onConnectionUpdate(update) {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) this.printQr(qr);
+
+    if (connection === 'open') {
+      this.reconnectAttempt = 0;
+      this.refreshBotJids();
+      this.logger.info(
+        { user: this.sock?.user?.id, name: this.sock?.user?.name, ai: gemini.isConfigured() },
+        'INSE AI conectado a WhatsApp'
+      );
+      if (!gemini.isConfigured()) {
+        this.logger.warn('GEMINI_API_KEY no configurada: las respuestas técnicas de IA no estarán disponibles hasta configurarla en .env');
+      }
+      return;
+    }
+
+    if (connection === 'close') {
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const loggedOut = statusCode === DisconnectReason?.loggedOut || statusCode === 401;
+      this.logger.warn({ statusCode }, 'Conexión de WhatsApp cerrada');
+      if (loggedOut) {
+        this.logger.error(
+          'Sesión de WhatsApp cerrada (logout). Elimina la carpeta sessions/ y reinicia para escanear un nuevo QR.'
+        );
+        this.stopped = true;
+        return;
+      }
+      if (this.stopped) return;
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      // Backoff exponencial con jitter (máx 60 s) para no martillar WhatsApp si el corte persiste
+      const restartRequired = statusCode === 515 || statusCode === DisconnectReason?.restartRequired;
+      const delay = restartRequired
+        ? 1000
+        : Math.min(60000, 2000 * Math.pow(2, Math.min(this.reconnectAttempt++, 5))) + Math.floor(Math.random() * 800);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect().catch((err) => this.logger.error({ err: err?.message }, 'Fallo al reconectar'));
+      }, delay);
+    }
+  }
+
+  printQr(qr) {
+    this.logger.info('Escanea el código QR con WhatsApp (Dispositivos vinculados) para vincular INSE AI:');
+    try {
+      // eslint-disable-next-line global-require
+      const qrcode = require('qrcode-terminal');
+      qrcode.generate(qr, { small: true }, (ascii) => {
+        // eslint-disable-next-line no-console
+        console.log(ascii);
+      });
+    } catch (_) {
+      // eslint-disable-next-line no-console
+      console.log('QR (vincular dispositivo):\n' + qr);
+    }
+  }
+
+  async stop() {
+    this.stopped = true;
+    if (this.pruneTimer) clearInterval(this.pruneTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    for (const entry of this.pendingResearch.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    this.pendingResearch.clear();
+    try {
+      this.sock?.end?.(undefined);
+    } catch (_) {
+      /* noop */
+    }
+    try {
+      await this.db.close();
+    } catch (_) {
+      /* noop */
+    }
+  }
+
+  refreshBotJids() {
+    this.botJids = new Set();
+    const u = this.sock?.user;
+    if (!u) return;
+    for (const id of [u.id, u.lid, u.jid, u.phoneNumber]) {
+      const n = normalizeJid(id);
+      if (n) this.botJids.add(n);
+    }
+  }
+
+  botJidsList() {
+    if (!this.botJids.size) this.refreshBotJids();
+    return [...this.botJids];
+  }
+
+  botPhoneDigits() {
+    if (this.sock?.user?.id) return jidDigits(this.sock.user.id);
+    return '';
+  }
+
+  pruneCaches() {
+    const now = Date.now();
+    for (const [id, ts] of this.processed) if (now - ts > 10 * 60 * 1000) this.processed.delete(id);
+    for (const [k, v] of this.metadataCache) if (now - v.ts > 5 * 60 * 1000) this.metadataCache.delete(k);
+    for (const [k, v] of this.recentAuthors) if (now - v.ts > 2 * 60 * 60 * 1000) this.recentAuthors.delete(k);
+    for (const [k, ts] of this.reactionSeen) if (now - ts > 30 * 1000) this.reactionSeen.delete(k);
+    for (const [k, ts] of this.reactionPointsSeen) if (now - ts > 10 * 60 * 1000) this.reactionPointsSeen.delete(k);
+    for (const [k, ts] of this.dmCooldown) if (now - ts > this.config.dmCooldownMs) this.dmCooldown.delete(k);
+    for (const [k, rec] of this.dailyAwards) if (rec.date !== todayKey()) this.dailyAwards.delete(k);
+    for (const [k, list] of this.recentJoins) {
+      const fresh = list.filter((j) => now - j.ts < 10 * 60 * 1000);
+      if (fresh.length) this.recentJoins.set(k, fresh);
+      else this.recentJoins.delete(k);
+    }
+    for (const [k, entry] of this.sentMessages) if (now - entry.ts > 60 * 60 * 1000) this.sentMessages.delete(k);
+    for (const [k, ts] of this.lastChatSendAt) if (now - ts > 10 * 60 * 1000) this.lastChatSendAt.delete(k);
+  }
+
+  isDuplicate(messageId) {
+    if (!messageId) return false;
+    if (this.processed.has(messageId)) return true;
+    this.processed.set(messageId, Date.now());
+    return false;
+  }
+
+  rememberAuthor(messageId, info) {
+    if (!messageId) return;
+    this.recentAuthors.set(messageId, { ...info, ts: Date.now() });
+    if (this.recentAuthors.size > 4000) {
+      const keys = this.recentAuthors.keys();
+      for (let i = 0; i < 1000; i++) {
+        const k = keys.next().value;
+        if (k === undefined) break;
+        this.recentAuthors.delete(k);
+      }
+    }
+  }
+
+  // ------------------------- Grupos / permisos -------------------------
+
+  /** Cache para Baileys: devuelve solo metadata fresca; undefined para que Baileys la pida a WhatsApp. */
+  cachedGroupMetadataFor(jid) {
+    const cached = this.metadataCache.get(jid);
+    if (cached && Date.now() - cached.ts < 4 * 60 * 1000) return cached.data;
+    return undefined;
+  }
+
+  /** Mensajes propios para retry receipts (Baileys 7 exige devolver solo mensajes fromMe). */
+  getMessageForRetry(key) {
+    if (!key || !key.fromMe || !key.id) return undefined;
+    const hit = this.sentMessages.get(key.id);
+    if (!hit) return undefined;
+    // refrescar LRU
+    this.sentMessages.delete(key.id);
+    this.sentMessages.set(key.id, hit);
+    return hit.message;
+  }
+
+  rememberSentMessage(sent, fallbackText) {
+    const id = sent?.key?.id;
+    if (!id) return;
+    const message = sent?.message || { conversation: String(fallbackText || '') };
+    this.sentMessages.set(id, {
+      key: { ...(sent.key || {}), id, fromMe: true },
+      message,
+      ts: Date.now()
+    });
+    if (this.sentMessages.size > 400) {
+      const oldest = this.sentMessages.keys().next().value;
+      if (oldest !== undefined) this.sentMessages.delete(oldest);
+    }
+  }
+
+  rememberLidMapping(a, b) {
+    if (!a || !b || a === b) return;
+    const aLid = a.endsWith('@lid');
+    const bLid = b.endsWith('@lid');
+    if (aLid && !bLid) this.lidToPhone.set(a, b);
+    else if (bLid && !aLid) this.lidToPhone.set(b, a);
+    if (this.lidToPhone.size > 5000) {
+      const first = this.lidToPhone.keys().next().value;
+      if (first !== undefined) this.lidToPhone.delete(first);
+    }
+  }
+
+  /** Devuelve el JID telefónico asociado a un usuario (si es PN lo deja igual; si es LID busca el mapeo). */
+  phoneJidOf(userId) {
+    if (!userId) return '';
+    if (userId.endsWith('@lid')) return this.lidToPhone.get(userId) || '';
+    return userId;
+  }
+
+  async getGroupMeta(chatId) {
+    const cached = this.metadataCache.get(chatId);
+    if (cached && Date.now() - cached.ts < 5 * 60 * 1000) return cached.data;
+    try {
+      const meta = await this.sock.groupMetadata(chatId);
+      this.metadataCache.set(chatId, { data: meta, ts: Date.now() });
+      return meta;
+    } catch (err) {
+      this.logger.debug({ err: err?.message, chatId }, 'No se pudo obtener metadata del grupo');
+      return cached?.data || null;
+    }
+  }
+
+  isParticipantAdmin(meta, userId) {
+    if (!meta || !Array.isArray(meta.participants)) return false;
+    const target = normalizeJid(userId);
+    const digits = jidDigits(userId);
+    return meta.participants.some((p) => {
+      if (!p.admin) return false;
+      const ids = [p.id, p.jid, p.lid, p.phoneNumber].filter(Boolean).map(normalizeJid);
+      if (ids.includes(target)) return true;
+      return digits && ids.some((id) => jidDigits(id) === digits);
+    });
+  }
+
+  isBotAdmin(meta) {
+    if (!meta) return false;
+    return this.botJidsList().some((jid) => this.isParticipantAdmin(meta, jid));
+  }
+
+  isAdminUser(userId, altId = '') {
+    const digits = [jidDigits(userId), jidDigits(altId)].filter(Boolean);
+    if (!digits.length) return false;
+    const admins = this.config.adminNumbers || [];
+    return digits.some((d) => admins.includes(d));
+  }
+
+  // ------------------------- Envío human-like -------------------------
+
+  async markRead(key) {
+    try {
+      await this.sock.readMessages([key]);
+    } catch (_) {
+      /* no crítico */
+    }
+  }
+
+  typingDelay(length, bubbleIndex = 0) {
+    const t = this.config.typing;
+    if (!t.enabled) return 0;
+    if (bubbleIndex > 0) {
+      return Math.max(250, Math.min(t.bubbleMaxMs, 350 + Math.min(length, 400) * 18));
+    }
+    return Math.max(t.minMs, Math.min(t.maxMs, t.minMs + length * t.perCharMs));
+  }
+
+  /**
+   * Envía texto simulando escritura humana: presencia composing, retraso dinámico
+   * proporcional a la longitud y división en burbujas lógicas.
+   * @returns {Promise<{messageIds: string[], bubbles: string[]}>}
+   */
+  /**
+   * Serializa los envíos y aplica pacing anti-ban: separación mínima por chat y global,
+   * con jitter aleatorio para no enviar a intervalos metronómicos.
+   */
+  async enqueueSend(chatId, payload, options) {
+    const run = async () => {
+      const pacing = this.config.pacing || {};
+      const active = pacing.enabled !== false && this.config.typing?.enabled !== false;
+      if (active) {
+        const now = Date.now();
+        const jitter = pacing.jitterMs ? Math.floor(Math.random() * (pacing.jitterMs + 1)) : 0;
+        const sinceChat = now - (this.lastChatSendAt.get(chatId) || 0);
+        const sinceAny = now - this.lastSendAt;
+        const wait = Math.max(0, (pacing.chatGapMs || 0) + jitter - sinceChat, (pacing.globalGapMs || 0) - sinceAny);
+        if (wait > 0) await sleep(wait);
+        const stamp = Date.now();
+        this.lastChatSendAt.set(chatId, stamp);
+        this.lastSendAt = stamp;
+      }
+      return this.sock.sendMessage(chatId, payload, options);
+    };
+    const result = this.sendQueue.then(run, run);
+    this.sendQueue = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  }
+
+  async sendHuman(chatId, text, { mentions = [], quote = null, maxBubbles = this.config.maxBubbles } = {}) {
+    const clean = gemini.formatForWhatsApp(String(text || ''));
+    if (!clean) return { messageIds: [], bubbles: [] };
+    let bubbles = gemini.splitMessage(clean, this.config.bubbleMaxLen);
+    if (bubbles.length > maxBubbles) {
+      bubbles = bubbles.slice(0, maxBubbles);
+    }
+
+    const messageIds = [];
+    try {
+      await this.sock.sendPresenceUpdate('composing', chatId);
+    } catch (_) {
+      /* no crítico */
+    }
+
+    try {
+      for (let i = 0; i < bubbles.length; i++) {
+        const bubble = bubbles[i];
+        const delay = this.typingDelay(bubble.length, i);
+        if (delay > 0) await sleep(delay);
+        const payload = { text: bubble };
+        if (mentions && mentions.length && i === bubbles.length - 1) payload.mentions = mentions;
+        const options = i === 0 && quote ? { quoted: quote } : undefined;
+        // eslint-disable-next-line no-await-in-loop
+        const sent = await this.enqueueSend(chatId, payload, options);
+        this.rememberSentMessage(sent, bubble);
+        if (sent?.key?.id) messageIds.push(sent.key.id);
+      }
+    } finally {
+      try {
+        await this.sock.sendPresenceUpdate('paused', chatId);
+      } catch (_) {
+        /* no crítico */
+      }
+    }
+    return { messageIds, bubbles };
+  }
+
+  async sendDM(jid, text, opts = {}) {
+    if (!jid) return { messageIds: [], bubbles: [] };
+    try {
+      return await this.sendHuman(jid, text, opts);
+    } catch (err) {
+      this.logger.warn({ jid, err: err?.message }, 'No se pudo enviar DM');
+      return { messageIds: [], bubbles: [] };
+    }
+  }
+
+  /**
+   * Registra la interacción en SQLite y envía la respuesta human-like,
+   * mapeando los IDs de los mensajes del bot a la interacción.
+   */
+  async recordAndSend({
+    chatId,
+    chatType,
+    userId,
+    userName,
+    message,
+    response,
+    topic = null,
+    category = null,
+    answeredBy = 'inse_ai',
+    mentions = [],
+    quote = null,
+    maxBubbles
+  }) {
+    const interactionId = await this.db.logInteraction({
+      chatId,
+      chatType,
+      userId,
+      userName,
+      message,
+      response,
+      topic,
+      category,
+      answeredBy
+    });
+    const { messageIds } = await this.sendHuman(chatId, response, { mentions, quote, maxBubbles });
+    if (messageIds.length) await this.db.addBotMessages(messageIds, interactionId);
+    return { interactionId, messageIds };
+  }
+
+  // ------------------------- Entrada de mensajes -------------------------
+
+  async onMessagesUpsert(upsert) {
+    if (!upsert) return;
+    const { messages = [], type } = upsert;
+    if (type && type !== 'notify') return;
+    for (const msg of messages) {
+      this.handleIncoming(msg).catch((err) =>
+        this.logger.error({ err: err?.stack || err, msgId: msg?.key?.id }, 'Error procesando mensaje')
+      );
+    }
+  }
+
+  async handleIncoming(msg) {
+    if (!msg || !msg.key || !msg.message) return;
+    const key = msg.key;
+    const chatId = key.remoteJid;
+    if (!chatId || key.fromMe) return;
+    if (isStatusBroadcast(chatId)) return;
+    if (!security.isValidWaJid(chatId)) return;
+
+    const isGroup = isGroupJid(chatId);
+    if (isGroup && this.config.allowedGroups.length && !this.config.allowedGroups.includes(chatId)) return;
+
+    const content = unwrapContent(msg.message);
+    if (!content) return;
+    const parsed = extractContent(content);
+    if (!parsed || parsed.type === 'protocol' || parsed.type === 'unknown') return;
+
+    const senderRaw = isGroup ? key.participant || parsed.contextInfo?.participant || '' : chatId;
+    if (!senderRaw) return;
+    const senderId = normalizeJid(senderRaw);
+    if (!senderId) return;
+    // Baileys 6.8+/7.x: en chats con direccionamiento LID, el JID alterno (PN) viaja en *Alt
+    const altRaw = isGroup ? key.participantAlt || '' : key.remoteJidAlt || '';
+    const senderAltId = altRaw ? normalizeJid(altRaw) : '';
+    if (senderAltId) this.rememberLidMapping(senderId, senderAltId);
+    if (this.botJidsList().includes(senderId) || (senderAltId && this.botJidsList().includes(senderAltId))) return;
+
+    // Reacciones que lleguen por upsert (respaldo de messages.reaction)
+    if (parsed.type === 'reaction') {
+      await this.react({
+        chatId,
+        targetKey: parsed.reactionKey,
+        emoji: parsed.reactionText,
+        reactorId: senderId,
+        reactorName: msg.pushName || ''
+      });
+      return;
+    }
+
+    if (this.isDuplicate(key.id) && !this.config.allowDuplicateIds) {
+      return;
+    }
+
+    const senderName = (msg.pushName || '').trim();
+    const text = security.sanitizeInput(parsed.text || '');
+    const contextInfo = parsed.contextInfo || null;
+    const visibleText = text || parsed.type;
+
+    // Autor reciente: permite gamificar reacciones 👍 a mensajes humanos
+    this.rememberAuthor(key.id, { userId: senderId, name: senderName, chatId, text: visibleText });
+
+    if (isGroup) {
+      const mod = await this.moderateGroupMessage({
+        msg,
+        chatId,
+        senderId,
+        senderAltId,
+        senderName,
+        parsed,
+        text
+      });
+      if (mod.removed) return;
+
+      // ¿Respondió un humano a una consulta pendiente de investigación?
+      this.maybeCancelResearch(chatId, msg, senderId, text, contextInfo);
+
+      // Gamificación por aportes (soluciones, bienvenidas, documentos)
+      await this.creditContributions({ chatId, senderId, senderName, text, contextInfo });
+    }
+
+    const isDM = !isGroup;
+    const addressed = isDM || this.isAddressedToBot({ msg, text, contextInfo, parsed });
+
+    if (!addressed) {
+      if (isGroup && this.config.groupReplyAll && text && parsed.type === 'text') {
+        const topic = security.classifyTopic(text);
+        if (topic.allowed && topic.onScore > 0 && /[?¿]/.test(text)) {
+          await this.handleAddressed({ msg, chatId, isGroup, senderId, senderName, text, parsed, contextInfo });
+        }
+      }
+      return;
+    }
+
+    await this.handleAddressed({ msg, chatId, isGroup, senderId, senderAltId, senderName, text, parsed, contextInfo });
+  }
+
+  mentionsBot(contextInfo, text) {
+    const botJids = this.botJidsList();
+    const mentioned = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid.map(normalizeJid) : [];
+    if (mentioned.some((j) => botJids.includes(j))) return true;
+    const digits = this.botPhoneDigits();
+    if (digits && text.includes('@' + digits)) return true;
+    // Algunos clientes escriben "@INSE AI" sin resolver mención
+    if (/@?\bINSE\s*AI\b/i.test(text)) return true;
+    for (const bj of botJids) {
+      const d = jidDigits(bj);
+      if (d && d.length >= 6 && text.includes('@' + d)) return true;
+    }
+    return false;
+  }
+
+  quotesBot(contextInfo) {
+    if (!contextInfo) return false;
+    const botJids = this.botJidsList();
+    const quotedParticipant = contextInfo.participant ? normalizeJid(contextInfo.participant) : '';
+    if (quotedParticipant && botJids.includes(quotedParticipant)) return true;
+    return false;
+  }
+
+  // ------------------------- Moderación activa -------------------------
+
+  async moderateGroupMessage({ msg, chatId, senderId, senderAltId = '', senderName, parsed, text }) {
+    if (this.isAdminUser(senderId, senderAltId)) return { removed: false };
+
+    const meta = await this.getGroupMeta(chatId);
+    if (meta && this.isParticipantAdmin(meta, senderId)) return { removed: false };
+
+    let violation = null;
+    if (parsed.type === 'vcard') {
+      violation = { kind: 'vcard' };
+    } else if (text) {
+      const links = security.findUnauthorizedLinks(text);
+      if (links.unauthorized.length) violation = { kind: 'link', links: links.unauthorized };
+    }
+    if (!violation) return { removed: false };
+
+    this.logger.info({ chatId, senderId, violation: violation.kind }, 'Moderación: mensaje no permitido');
+
+    // 1) Eliminar el mensaje de forma limpia
+    let deleted = false;
+    try {
+      await this.sock.sendMessage(chatId, { delete: msg.key });
+      deleted = true;
+    } catch (err) {
+      this.logger.warn({ chatId, err: err?.message, botAdmin: this.isBotAdmin(meta) }, 'No se pudo eliminar el mensaje (¿el bot es admin?)');
+    }
+
+    // 2) Aviso discreto en el grupo
+    try {
+      const mention = security.mentionTag(senderId);
+      const notice = deleted
+        ? `⚠️ ${mention}, en este grupo no se permiten enlaces externos ni contactos personales sin autorización. Eliminé tu mensaje y te expliqué las reglas por privado. Para promocionarte, regístrate como proveedor verificado.`
+        : `⚠️ ${mention}, en este grupo no se permiten enlaces externos ni contactos personales sin autorización. Te expliqué las reglas por privado. Para promocionarte, regístrate como proveedor verificado.`;
+      await this.sendHuman(chatId, notice, { mentions: [senderId], maxBubbles: 1 });
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'No se pudo enviar aviso de moderación');
+    }
+
+    // 3) DM automático al infractor (con cooldown para no repetir cada vez)
+    const lastDm = this.dmCooldown.get(senderId) || 0;
+    if (Date.now() - lastDm > this.config.dmCooldownMs) {
+      this.dmCooldown.set(senderId, Date.now());
+      await this.db.setPending(senderId, { flow: 'provider_offer', data: {} });
+      const dm = [
+        `Hola${senderName ? ' ' + senderName : ''} 👋 Soy INSE AI, asistente del grupo.`,
+        '',
+        'Para mantener el grupo ordenado no se permiten enlaces externos ni contactos personales (vcards) sin autorización. Tu mensaje fue eliminado.',
+        '',
+        'Si ofreces servicios eléctricos puedes promocionarte de forma autorizada: regístrate como *proveedor verificado* y tu ficha aparecerá en el directorio. Así puedo recomendarte cuando alguien busque un especialista.',
+        '',
+        '¿Quieres registrar tus servicios ahora? Responde *SÍ* para comenzar o *NO* para continuar solo como miembro.',
+        '',
+        '_(Puedes escribir *cancelar* en cualquier momento para salir)._'
+      ].join('\n');
+      await this.sendDM(senderId, dm);
+    }
+
+    return { removed: true };
+  }
+
+  cancelResearchEntry(key, reason) {
+    const entry = this.pendingResearch.get(key);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    this.pendingResearch.delete(key);
+    this.logger.info({ key, reason }, 'Investigación autónoma cancelada');
+  }
+
+  maybeCancelResearch(chatId, msg, senderId, text, contextInfo) {
+    if (!this.pendingResearch.size) return;
+    void msg;
+    const quotedId = contextInfo?.stanzaId || null;
+    const quotedParticipant = contextInfo?.participant ? normalizeJid(contextInfo.participant) : null;
+    const mentioned = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid.map(normalizeJid) : [];
+    const clean = String(text || '').trim();
+    const isCommand = Boolean(security.parseCommand(clean));
+    const looksLikeAnswer =
+      !isCommand && clean.length >= 15 && !/[?¿]\s*$/.test(clean) && security.classifyTopic(clean).onScore > 0;
+
+    for (const [pKey, entry] of this.pendingResearch) {
+      if (entry.chatId !== chatId) continue;
+      if (entry.userId === senderId) continue;
+      const responds =
+        (quotedId && quotedId === entry.askMessageId) ||
+        (quotedParticipant && quotedParticipant === entry.userId) ||
+        mentioned.includes(entry.userId) ||
+        looksLikeAnswer;
+      if (responds) {
+        this.cancelResearchEntry(pKey, 'un humano respondió en el grupo');
+      }
+    }
+  }
+
+  isAddressedToBot({ text, contextInfo }) {
+    const command = security.parseCommand(text || '');
+    if (command && command.known) return true;
+    if (this.mentionsBot(contextInfo, text || '')) return true;
+    if (this.quotesBot(contextInfo)) return true;
+    return false;
+  }
+
+  canAward(userId) {
+    const date = todayKey();
+    const rec = this.dailyAwards.get(userId);
+    if (!rec || rec.date !== date) return true;
+    return rec.count < 8;
+  }
+
+  consumeAward(userId) {
+    const date = todayKey();
+    const rec = this.dailyAwards.get(userId);
+    if (!rec || rec.date !== date) this.dailyAwards.set(userId, { date, count: 1 });
+    else rec.count += 1;
+  }
+
+  async creditContributions({ chatId, senderId, senderName, text, contextInfo }) {
+    if (!text) return;
+
+    // Bienvenidas a nuevos miembros
+    if (security.detectWelcomeContribution(text)) {
+      const joins = this.recentJoins.get(chatId) || [];
+      for (const join of joins) {
+        if (join.awarded) continue;
+        const mentioned = Array.isArray(contextInfo?.mentionedJid) && contextInfo.mentionedJid.map(normalizeJid).includes(join.userId);
+        const quoted = contextInfo?.participant && normalizeJid(contextInfo.participant) === join.userId;
+        if ((mentioned || quoted) && this.canAward(senderId)) {
+          join.awarded = true;
+          this.consumeAward(senderId);
+          await this.db
+            .addVoltios({ userId: senderId, name: senderName, points: 3 })
+            .catch((err) => this.logger.warn({ err: err?.message }, 'Error sumando voltios por bienvenida'));
+        }
+      }
+      return;
+    }
+
+    const isReply = Boolean(contextInfo?.quotedMessage || contextInfo?.stanzaId);
+    const result = security.detectHelpfulContribution(text, { isReply });
+    if (!result.helpful) return;
+    if (!this.canAward(senderId)) return;
+    this.consumeAward(senderId);
+    try {
+      await this.db.addVoltios({
+        userId: senderId,
+        name: senderName,
+        points: result.points,
+        isAnswer: result.reason === 'respuesta_tecnica'
+      });
+      this.logger.debug({ senderId, points: result.points, reason: result.reason }, 'Voltios otorgados');
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'Error otorgando voltios');
+    }
+  }
+
+  // ------------------------- Ruteo de mensajes dirigidos -------------------------
+
+  async handleAddressed({ msg, chatId, isGroup, senderId, senderAltId = '', senderName, text, parsed, contextInfo }) {
+    void contextInfo;
+    const chatType = isGroup ? 'group' : 'dm';
+    const quote = isGroup ? msg : null;
+
+    // 1) Comandos
+    const command = security.parseCommand(text);
+    if (command) {
+      if (command.known) {
+        await this.handleCommand({ command, msg, chatId, isGroup, senderId, senderAltId, senderName, quote });
+      } else {
+        await this.recordAndSend({
+          chatId,
+          chatType,
+          userId: senderId,
+          userName: senderName,
+          message: text,
+          response: 'No reconocí ese comando. Escribe *!menu* para ver todo lo que puedo hacer.',
+          topic: 'command',
+          quote
+        });
+        await this.markRead(msg.key);
+      }
+      return;
+    }
+
+    // 2) Blindaje anti prompt-injection (tiene prioridad sobre cualquier flujo)
+    if (text) {
+      const injection = security.detectPromptInjection(text);
+      if (injection.detected) {
+        this.logger.warn({ senderId, reason: injection.reason }, 'Intento de prompt-injection bloqueado');
+        await this.recordAndSend({
+          chatId,
+          chatType,
+          userId: senderId,
+          userName: senderName,
+          message: text,
+          response: security.IMMUTABLE.INJECTION,
+          topic: 'security_blocked',
+          quote
+        });
+        return;
+      }
+    }
+
+    // 3) Mensajes sin texto (imagen, audio, sticker, ubicación)
+    if (!text) {
+      const response = ['image', 'video', 'document'].includes(parsed.type)
+        ? 'Recibí tu archivo. Por ahora solo puedo analizar texto: descríbeme tu consulta eléctrica (marca, modelo, norma o lo que necesitas saber) y te ayudo.'
+        : 'Por ahora solo puedo procesar mensajes de texto. Escríbeme tu consulta sobre instalaciones eléctricas o normativa SEC.';
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: `[${parsed.type}]`,
+        response,
+        topic: 'other',
+        category: 'general',
+        quote
+      });
+      await this.markRead(msg.key);
+      return;
+    }
+
+    await this.markRead(msg.key);
+
+    // 4) Flujos guiados por DM (onboarding / negociación / registro de proveedor)
+    if (!isGroup) {
+      const pending = await this.db.getPending(senderId);
+      if (pending && pending.flow) {
+        await this.handlePendingFlow({ pending, chatId, senderId, senderName, text });
+        return;
+      }
+    }
+
+    // 5) Saludos / agradecimientos rápidos (sin consumir IA)
+    if (GREETING_REGEX.test(text)) {
+      const response = isGroup
+        ? `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy INSE AI. Puedes mencionarme con tu consulta eléctrica o escribir *!menu* para ver comandos.`
+        : `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy *INSE AI*, tu asistente para instalaciones eléctricas y normativa SEC (Chile).\n\nPuedes preguntarme lo que necesites sobre tableros, empalmes, certificación TE1/TE2/TE3, Pliegos RIC y más.\n\nEscribe *!menu* para ver todo lo que puedo hacer.`;
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response,
+        topic: 'greeting',
+        category: 'general',
+        quote
+      });
+      return;
+    }
+    if (THANKS_REGEX.test(text)) {
+      const response = '¡De nada! 🙌 Si tienes otra duda eléctrica o de normativa SEC, aquí estoy. Si te fui útil, reacciona con 👍 a mi respuesta.';
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response,
+        topic: 'greeting',
+        category: 'general',
+        quote
+      });
+      return;
+    }
+
+    // 6) Control de temática estricto
+    const topicCheck = security.classifyTopic(text);
+    if (!topicCheck.allowed) {
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response: security.IMMUTABLE.OUT_OF_TOPIC,
+        topic: 'offtopic',
+        category: 'general',
+        quote
+      });
+      return;
+    }
+
+    // 7) Intención comercial / proveedor (heurística + IA si aporta)
+    let cls = gemini.heuristicClassify(text);
+    if (
+      gemini.isConfigured() &&
+      (cls.needs_provider || cls.offers_service || cls.topic === 'commercial' || /recomiend|proveedor|presupuesto|cotiza|instalador|electricista|contacto/i.test(text))
+    ) {
+      try {
+        cls = await gemini.classifyMessage(text);
+      } catch (_) {
+        /* conservar heurística */
+      }
+    }
+
+    if (cls.needs_provider) {
+      await this.handleProviderMatchmaking({ msg, chatId, isGroup, senderId, senderName, text, cls, quote });
+      return;
+    }
+    if (cls.offers_service) {
+      await this.handleServiceOffer({ msg, chatId, isGroup, senderId, senderName, text, quote });
+      return;
+    }
+
+    // 8) Consulta técnica (RAG RIC + escalación + investigación autónoma)
+    await this.handleTechnicalQuestion({ msg, chatId, isGroup, senderId, senderName, text, cls, topicCheck, quote });
+  }
+
+  // ------------------------- Respuesta técnica -------------------------
+
+  async handleTechnicalQuestion({ msg, chatId, isGroup, senderId, senderName, text, cls, topicCheck, quote }) {
+    const chatType = isGroup ? 'group' : 'dm';
+    const category = cls?.category && cls.category !== 'general' ? cls.category : topicCheck?.category || 'general';
+    const region = cls?.region || security.extractRegion(text) || null;
+
+    if (!gemini.isConfigured()) {
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response: 'Mi servicio de inteligencia no está disponible en este momento. Intenta nuevamente más tarde o consulta con un especialista del grupo.',
+        topic: 'technical',
+        category,
+        quote
+      });
+      return;
+    }
+
+    let profile = null;
+    try {
+      profile = await this.db.getProfile(senderId);
+    } catch (_) {
+      /* no crítico */
+    }
+
+    const [matched, validated] = await Promise.all([this.db.searchKnowledge(text, 5), this.db.getValidatedKnowledge(20)]);
+    const knowledgeMap = new Map();
+    for (const k of [...matched, ...validated]) {
+      if (k && !knowledgeMap.has(k.id)) knowledgeMap.set(k.id, k);
+    }
+    const knowledge = [...knowledgeMap.values()].slice(0, 8);
+
+    let answer;
+    try {
+      answer = await gemini.askTechnical({
+        question: text,
+        knowledge,
+        userContext: {
+          region: region || profile?.region || null,
+          specialty: profile?.specialty || null,
+          isGroup
+        }
+      });
+    } catch (err) {
+      this.logger.error({ err: err?.message }, 'Error consultando el motor de inteligencia');
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response: 'Tuve un problema procesando tu consulta. Intenta nuevamente en unos minutos.',
+        topic: 'technical_error',
+        category,
+        quote
+      });
+      return;
+    }
+
+    const reply = answer.text || security.IMMUTABLE.NO_SPEC;
+    await this.recordAndSend({
+      chatId,
+      chatType,
+      userId: senderId,
+      userName: senderName,
+      message: text,
+      response: reply,
+      topic: answer.unknown ? 'technical_no_spec' : 'technical',
+      category,
+      quote
+    });
+
+    if (!answer.unknown) return;
+
+    // Escalación inteligente a humanos: mejor experto por reputación (Voltios)
+    let expert = null;
+    try {
+      expert = await this.db.getExpert({
+        category: category !== 'general' ? category : null,
+        region: region || profile?.region || null,
+        excludeUserId: senderId
+      });
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'No se pudo consultar reputación');
+    }
+    if (expert) {
+      const expertJid = normalizeJid(expert.user_id);
+      const validJid = security.isValidWaJid(expertJid);
+      try {
+        if (isGroup && validJid) {
+          const mention = security.mentionTag(expertJid);
+          await this.sendHuman(
+            chatId,
+            `Ese dato no está en mi base normativa actual, pero ${mention} es quien mejor domina el tema. Te pasé su contacto por privado 📩`,
+            { mentions: [expertJid], maxBubbles: 1 }
+          );
+        }
+        await this.sendDM(senderId, this.formatExpertContact(expert), validJid ? { mentions: [expertJid] } : {});
+      } catch (err) {
+        this.logger.warn({ err: err?.message }, 'No se pudo enviar escalación a especialista');
+      }
+    }
+
+    // Investigación autónoma web: en grupo espera a que ningún humano responda; en DM investiga de inmediato
+    if (isGroup) {
+      this.scheduleResearch({
+        chatId,
+        userId: senderId,
+        userName: senderName,
+        question: text,
+        askMessageId: msg.key.id,
+        category,
+        region
+      });
+    } else {
+      this.runResearchAndDM({
+        userId: senderId,
+        userName: senderName,
+        question: text,
+        category,
+        region
+      }).catch((err) => this.logger.warn({ err: err?.message }, 'Error en investigación autónoma'));
+    }
+  }
+
+  formatExpertContact(expert) {
+    const jid = normalizeJid(expert.user_id || '');
+    const tag = security.isValidWaJid(jid) ? security.mentionTag(jid) : '';
+    return [
+      '👷 *Especialista sugerido por INSE AI*',
+      `• Nombre: ${expert.display_name || expert.name || 'Especialista'}${tag ? ` (${tag})` : ''}`,
+      `• Rango: ${expert.rank || 'Aprendiz'} — ${Number(expert.voltios) || 0} voltios`,
+      expert.specialty ? `• Especialidad: ${expert.specialty}` : null,
+      expert.region ? `• Región: ${expert.region}` : null,
+      expert.certification ? `• Certificación SEC: ${expert.certification}` : null,
+      '',
+      'Es un miembro de la comunidad con buena reputación en el tema. Puedes contactarlo por este chat.'
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  // ------------------------- Matchmaking comercial -------------------------
+
+  async handleProviderMatchmaking({ chatId, isGroup, senderId, senderName, text, cls, quote }) {
+    const chatType = isGroup ? 'group' : 'dm';
+    const region = cls?.region || security.extractRegion(text) || null;
+    let category = cls?.category && cls.category !== 'general' ? cls.category : security.detectCategory(text);
+    if (!category || category === 'general') category = null;
+
+    let providers = [];
+    const searchOrder = [
+      { category, region },
+      { category: null, region },
+      { category, region: null },
+      { category: null, region: null }
+    ];
+    for (const filters of searchOrder) {
+      // eslint-disable-next-line no-await-in-loop
+      providers = await this.db.findProviders({ ...filters, limit: 5 });
+      if (providers.length) break;
+    }
+
+    if (!providers.length) {
+      const response =
+        'Todavía no tengo proveedores verificados registrados para esa necesidad. Si eres instalador o proveedor, escribe *!registrar* y te guío para aparecer en el directorio.';
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response,
+        topic: 'commercial_missing',
+        category: category || 'general',
+        answeredBy: 'matchmaking',
+        quote
+      });
+      return;
+    }
+
+    let choice = null;
+    try {
+      choice = await gemini.matchmake({ query: text, category, region, providers });
+    } catch (_) {
+      /* fallback dentro de matchmake */
+    }
+    const chosen = (choice && providers.find((p) => Number(p.id) === Number(choice.providerId))) || providers[0];
+    const contactBlock = this.formatProviderContact(chosen, choice?.reason);
+    const contactJid = normalizeJid(chosen.user_id || '');
+    const mentions = security.isValidWaJid(contactJid) ? [contactJid] : [];
+
+    if (isGroup) {
+      // Los contactos se entregan EXCLUSIVAMENTE por DM
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response: '📩 Te envié por mensaje privado el contacto del proveedor verificado que mejor coincide con tu consulta.',
+        topic: 'matchmaking',
+        category: category || chosen.category,
+        answeredBy: 'matchmaking',
+        quote,
+        maxBubbles: 1
+      });
+      await this.sendDM(senderId, contactBlock, { mentions });
+      if (mentions.length === 0 && chosen.phone) {
+        this.logger.debug({ providerId: chosen.id }, 'Proveedor sin JID válido: se envió con teléfono');
+      }
+    } else {
+      await this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: text,
+        response: contactBlock,
+        topic: 'matchmaking',
+        category: category || chosen.category,
+        answeredBy: 'matchmaking',
+        mentions
+      });
+    }
+  }
+
+  formatProviderContact(p, reason) {
+    const jid = normalizeJid(p.user_id || '');
+    const tag = security.isValidWaJid(jid) ? security.mentionTag(jid) : p.phone || 'Contacto disponible en el directorio';
+    return [
+      '✅ *Proveedor verificado — INSE AI*',
+      reason ? `_${reason}_` : null,
+      '',
+      `• *${p.company || p.name}*${p.company && p.name && p.company !== p.name ? ` (contacto: ${p.name})` : ''}`,
+      `• Categoría: ${p.category}`,
+      `• Región: ${p.region}${p.comuna ? ' — ' + p.comuna : ''}`,
+      p.specialization ? `• Especialidad: ${p.specialization}` : null,
+      p.certification ? `• Certificación SEC: ${p.certification}` : null,
+      p.is_pro ? '• ⭐ Proveedor Pro' : null,
+      p.description ? `• ${p.description}` : null,
+      '',
+      `📞 Contacto: ${tag}`
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  async handleServiceOffer({ chatId, isGroup, senderId, senderName, text, quote }) {
+    const chatType = isGroup ? 'group' : 'dm';
+    const existing = await this.db.getProviderByUser(senderId);
+    if (existing && existing.status === 'active') {
+      const response = 'Ya tienes una ficha de proveedor verificada en el directorio. Si quieres actualizarla, escribe *!registrar* y te guío de nuevo.';
+      await this.recordAndSend({ chatId, chatType, userId: senderId, userName: senderName, message: text, response, topic: 'commercial_offer', category: 'general', quote });
+      return;
+    }
+
+    if (!isGroup) {
+      await this.startProviderFlow({
+        chatId,
+        userId: senderId,
+        senderName,
+        preface: '¡Excelente! Vamos a registrar tus servicios en el directorio de proveedores verificados de INSE AI.'
+      });
+      return;
+    }
+
+    await this.recordAndSend({
+      chatId,
+      chatType,
+      userId: senderId,
+      userName: senderName,
+      message: text,
+      response: `¡Gracias por ofrecer tus servicios, ${security.mentionTag(senderId)}! Para promocionarlos en el grupo necesitas estar registrado como proveedor verificado. Te escribí por privado para comenzar el registro 📩`,
+      topic: 'commercial_offer',
+      category: 'general',
+      mentions: [senderId],
+      quote
+    });
+    await this.startProviderFlow({ chatId: senderId, userId: senderId, senderName });
+  }
+
+  // ------------------------- Flujos guiados por DM -------------------------
+
+  async logFlowReply({ chatId, senderId, senderName, message, response, topic, category = 'general' }) {
+    return this.recordAndSend({
+      chatId,
+      chatType: 'dm',
+      userId: senderId,
+      userName: senderName,
+      message: message || '',
+      response,
+      topic,
+      category
+    });
+  }
+
+  async handlePendingFlow({ pending, chatId, senderId, senderName, text }) {
+    const clean = (text || '').trim();
+    if (isCancel(clean)) {
+      await this.db.setPending(senderId, null);
+      await this.logFlowReply({
+        chatId,
+        senderId,
+        senderName,
+        message: clean,
+        response: 'Listo, cancelé el proceso. Cuando quieras retomarlo escribe *!menu*.',
+        topic: 'flow_cancelled'
+      });
+      return;
+    }
+    switch (pending.flow) {
+      case 'onboarding':
+        await this.handleOnboardingStep({ pending, chatId, senderId, senderName, text: clean });
+        return;
+      case 'provider_offer':
+        await this.handleProviderOfferAnswer({ pending, chatId, senderId, senderName, text: clean });
+        return;
+      case 'provider_registration':
+        await this.handleProviderRegistrationStep({ pending, chatId, senderId, senderName, text: clean });
+        return;
+      default:
+        await this.db.setPending(senderId, null);
+        await this.logFlowReply({
+          chatId,
+          senderId,
+          senderName,
+          message: clean,
+          response: 'Perdí el hilo de ese proceso. Escribe *!menu* para ver lo que puedo hacer.',
+          topic: 'flow_unknown'
+        });
+    }
+  }
+
+  // ---------- Onboarding de nuevos miembros ----------
+
+  async startOnboardingDM({ userId, senderName, groupName }) {
+    const existing = await this.db.getProfile(userId);
+    if (existing && existing.onboarding_complete) {
+      await this.db.setPending(userId, null);
+      await this.sendDM(
+        userId,
+        `¡Hola de nuevo${existing.name ? ' ' + existing.name : ''}! 👋 Ya tienes tu perfil profesional registrado en INSE AI. Escribe *!menu* si necesitas algo o *!registrar* para ofrecer tus servicios como proveedor verificado.`
+      );
+      return;
+    }
+    await this.db.upsertProfile(userId, { onboarding_step: 0, onboarding_complete: 0 });
+    await this.db.setPending(userId, { flow: 'onboarding', step: 0 });
+    const safeGroup = groupName ? String(groupName).replace(/[*_~`]/g, '').slice(0, 60) : '';
+    const intro = [
+      `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy *INSE AI*, el asistente${safeGroup ? ` del grupo *${safeGroup}*` : ''}.`,
+      '',
+      'Te haré 4 preguntas rápidas para armar tu perfil profesional (te toma menos de un minuto).',
+      '',
+      '1/4 · ¿Cuál es tu nombre?'
+    ].join('\n');
+    await this.sendDM(userId, intro);
+  }
+
+  async handleOnboardingStep({ pending, chatId, senderId, senderName, text }) {
+    const step = Number(pending.step ?? 0);
+    const profile = (await this.db.getProfile(senderId)) || {};
+    const reply = (response) =>
+      this.logFlowReply({ chatId, senderId, senderName, message: text, response, topic: 'onboarding' });
+
+    if (step === 0) {
+      const name = text.slice(0, 80);
+      if (name.length < 2) {
+        await reply('Necesito un nombre válido. ¿Cómo te llamas?');
+        return;
+      }
+      await this.db.upsertProfile(senderId, { name, onboarding_step: 1 });
+      await this.db.setPending(senderId, { flow: 'onboarding', step: 1 });
+      await reply(
+        `Encantado de conocerte, ${name}. 👋\n\n2/4 · ¿Qué certificación SEC tienes? (ej: TE1, TE2, TE3, Clase A, Clase B, Clase C, Clase D, o escribe "ninguna")`
+      );
+      return;
+    }
+
+    if (step === 1) {
+      const certification = text.slice(0, 80);
+      await this.db.upsertProfile(senderId, { certification, onboarding_step: 2 });
+      await this.db.setPending(senderId, { flow: 'onboarding', step: 2 });
+      await reply('3/4 · ¿En qué región de Chile trabajas? (ej: Metropolitana, Valparaíso, Biobío...)');
+      return;
+    }
+
+    if (step === 2) {
+      const region = security.extractRegion(text);
+      if (!region) {
+        await reply('No reconocí la región. Escríbela de nuevo, por favor.\nRegiones: ' + security.REGION_NAMES.join(', ') + '.');
+        return;
+      }
+      await this.db.upsertProfile(senderId, { region, onboarding_step: 3 });
+      await this.db.setPending(senderId, { flow: 'onboarding', step: 3 });
+      await reply(
+        `Perfecto, ${region} 🇨🇱.\n\n4/4 · ¿Cuál es tu especialidad principal? (ej: instalaciones domiciliarias, tableros eléctricos, energía solar, motores, automatización, certificación TE1...)`
+      );
+      return;
+    }
+
+    // step === 3 → completar perfil
+    const specialty = text.slice(0, 120);
+    await this.db.upsertProfile(senderId, { specialty, onboarding_step: 99, onboarding_complete: 1 });
+    await this.db.setPending(senderId, null);
+    await this.db
+      .addVoltios({ userId: senderId, name: profile.name || senderName, points: 5 })
+      .catch((err) => this.logger.warn({ err: err?.message }, 'Error sumando voltios por perfil'));
+
+    const summary = [
+      `✅ ¡Perfil listo${profile.name ? ', ' + profile.name : ''}!`,
+      '',
+      `• Certificación SEC: ${profile.certification || 'No indicada'}`,
+      `• Región: ${profile.region || 'No indicada'}`,
+      `• Especialidad: ${specialty}`,
+      '',
+      'Con esto ya participas en la comunidad y sumas *Voltios* cuando ayudas a otros.',
+      '',
+      '¿Ofreces servicios y quieres aparecer en el directorio de *proveedores verificados*? Escríbeme *!registrar* y te guío.',
+      'Escribe *!menu* para ver todo lo que puedo hacer.'
+    ].join('\n');
+    await reply(summary);
+  }
+
+  // ---------- Oferta de registro tras moderación ----------
+
+  async handleProviderOfferAnswer({ chatId, senderId, senderName, text }) {
+    if (isYes(text)) {
+      await this.startProviderFlow({
+        chatId,
+        userId: senderId,
+        senderName,
+        preface: '¡Genial! Vamos a crear tu ficha de proveedor verificado.'
+      });
+      return;
+    }
+    if (isNo(text)) {
+      await this.db.setPending(senderId, null);
+      await this.logFlowReply({
+        chatId,
+        senderId,
+        senderName,
+        message: text,
+        response:
+          'Sin problema. Seguiré moderando los enlaces y contactos del grupo para mantenerlo ordenado. Si algún día quieres promocionar tus servicios, escribe *!registrar*.',
+        topic: 'provider_offer'
+      });
+      return;
+    }
+    await this.logFlowReply({
+      chatId,
+      senderId,
+      senderName,
+      message: text,
+      response: 'Responde *SÍ* para registrar tus servicios como proveedor verificado o *NO* para continuar solo como miembro. (Escribe *cancelar* para salir).',
+      topic: 'provider_offer'
+    });
+  }
+
+  // ---------- Registro / negociación de proveedores ----------
+
+  async startProviderFlow({ chatId, userId, senderName, preface = '' }) {
+    const data = { name: senderName || '' };
+    await this.db.upsertProfile(userId, {});
+    await this.db.setPending(userId, { flow: 'provider_registration', step: 'name', data });
+    const intro = [
+      preface || 'Vamos a registrar tus servicios en el directorio de proveedores verificados de INSE AI.',
+      '',
+      'Te haré unas preguntas breves. Escribe *cancelar* si quieres salir en cualquier momento.',
+      '',
+      '1/6 · ¿Cuál es el nombre de tu empresa o de tu servicio? (si es tu nombre, responde *sí*)'
+    ].join('\n');
+    await this.logFlowReply({
+      chatId,
+      senderId: userId,
+      senderName,
+      message: '',
+      response: intro,
+      topic: 'provider_registration'
+    });
+  }
+
+  buildProviderSummary(data) {
+    return [
+      '📋 *Resumen de tu ficha*',
+      `• Empresa/servicio: ${data.name || '—'}`,
+      `• Categoría: ${data.category || 'instalacion'}`,
+      `• Región: ${data.region || '—'}${data.comuna ? ' — ' + data.comuna : ''}`,
+      data.specialty ? `• Especialidad: ${data.specialty}` : null,
+      `• Certificación SEC: ${data.certification || 'No indicada'}`,
+      `• Contacto: ${data.phone || '—'}`,
+      data.description ? `• Descripción: ${data.description}` : null
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  async handleProviderRegistrationStep({ pending, chatId, senderId, senderName, text }) {
+    const step = pending.step || 'name';
+    const data = { ...(pending.data || {}) };
+    const reply = (response) =>
+      this.logFlowReply({
+        chatId,
+        senderId,
+        senderName,
+        message: text,
+        response,
+        topic: 'provider_registration',
+        category: data.category || 'commercial'
+      });
+    const go = async (nextStep, patch, prompt) => {
+      Object.assign(data, patch);
+      await this.db.setPending(senderId, { flow: 'provider_registration', step: nextStep, data });
+      await reply(prompt);
+    };
+
+    switch (step) {
+      case 'name': {
+        let name;
+        if ((isYes(text) || /^(mismo|misma|mi nombre)$/i.test(normAnswer(text))) && (data.name || senderName)) {
+          name = data.name || senderName;
+        } else if (text.length < 2) {
+          await reply('Necesito un nombre válido. ¿Cuál es el nombre de tu empresa o servicio?');
+          return;
+        } else {
+          name = text.slice(0, 80);
+        }
+        await go(
+          'description',
+          { name },
+          `Gracias, ${name}. ✍️\n\n2/6 · Describe brevemente los servicios que ofreces (ej: instalación de tableros, emergencias 24/7, certificación TE1, energía solar).`
+        );
+        return;
+      }
+      case 'description': {
+        if (text.length < 10) {
+          await reply('Cuéntame un poco más (al menos una frase) sobre los servicios que ofreces, por favor.');
+          return;
+        }
+        const inferred = await gemini.inferProviderFields(text);
+        await go(
+          'region',
+          {
+            rawDescription: text.slice(0, 500),
+            description: inferred.description,
+            category: inferred.category,
+            specialty: inferred.specialty
+          },
+          `Anotado. Clasifiqué tu servicio en la categoría *${inferred.category}* (${inferred.specialty}).\n\n3/6 · ¿En qué región de Chile operas? (ej: Metropolitana, Valparaíso, Biobío...)`
+        );
+        return;
+      }
+      case 'region': {
+        const region = security.extractRegion(text);
+        if (!region) {
+          await reply('No reconocí la región. Escríbela de nuevo.\nRegiones: ' + security.REGION_NAMES.join(', ') + '.');
+          return;
+        }
+        await go(
+          'comuna',
+          { region },
+          `Región: *${region}*.\n\n4/6 · ¿En qué comuna(s) trabajas? (si cubres toda la región escribe *toda la región*).`
+        );
+        return;
+      }
+      case 'comuna': {
+        const comuna = text.slice(0, 80);
+        await go('certification', { comuna }, 'Listo.\n\n5/6 · ¿Qué certificación SEC tienes? (TE1, TE2, TE3, Clase A/B/C/D, o escribe *ninguna*)');
+        return;
+      }
+      case 'certification': {
+        const certification = text.slice(0, 80);
+        await go(
+          'phone',
+          { certification },
+          'Perfecto.\n\n6/6 · ¿Qué número de contacto quieres mostrar? (escribe *sí* para usar tu número de WhatsApp)'
+        );
+        return;
+      }
+      case 'phone': {
+        let phone = null;
+        if (isYes(text) || /^(mismo|este|el mismo)$/i.test(normAnswer(text))) {
+          const pn = this.phoneJidOf(senderId);
+          if (pn && pn.endsWith('@s.whatsapp.net')) phone = jidDigits(pn);
+        } else {
+          const digits = onlyDigits(text);
+          if (digits.length >= 8) {
+            phone = digits.length === 9 && digits.startsWith('9') ? '56' + digits : digits;
+          }
+        }
+        if (!phone) {
+          await reply('No reconocí un número válido. Escríbeme solo los dígitos (ej: 56912345678) o responde *sí* para usar tu número de WhatsApp.');
+          return;
+        }
+        const summary = this.buildProviderSummary({ ...data, phone });
+        await go('confirm', { phone }, `${summary}\n\n¿Confirmas que publiquemos esta ficha en el directorio de proveedores verificados? (Responde *SÍ* o *NO*)`);
+        return;
+      }
+      case 'confirm': {
+        if (isYes(text)) {
+          const profile = await this.db.getProfile(senderId);
+          const providerData = {
+            userId: senderId,
+            name: (profile?.name || senderName || data.name || 'Proveedor').slice(0, 80),
+            company: (data.name || profile?.name || senderName || 'Proveedor').slice(0, 100),
+            category: data.category || 'instalacion',
+            region: data.region || 'Sin especificar',
+            comuna: data.comuna || null,
+            specialization: data.specialty || null,
+            certification: data.certification && /^(ninguna|no|sin)$/i.test(data.certification.trim()) ? null : data.certification || null,
+            phone: data.phone || jidDigits(this.phoneJidOf(senderId)) || jidDigits(senderId),
+            description: data.description || null,
+            isPro: 0,
+            status: 'active'
+          };
+          const result = await this.db.registerProvider(providerData);
+          await this.db.setPending(senderId, null);
+          await this.db
+            .addVoltios({ userId: senderId, name: providerData.name, points: 5 })
+            .catch((err) => this.logger.warn({ err: err?.message }, 'Error sumando voltios por registro'));
+          await reply(
+            [
+              `✅ *¡Ficha publicada!* (ID ${result.id})`,
+              '',
+              this.buildProviderSummary({ ...data, name: providerData.company, phone: providerData.phone }),
+              '',
+              result.updated
+                ? 'Actualicé tu ficha existente en el directorio.'
+                : 'Ya apareces en el directorio de proveedores verificados: cuando alguien pida un especialista de tu categoría y región, INSE AI te recomendará por mensaje privado.',
+              '',
+              'El distintivo ⭐ *Proveedor Pro* lo asigna un administrador tras verificar tus antecedentes.',
+              'Para modificar tu ficha escribe *!registrar*. Para ver tus datos, *!perfil*.'
+            ].join('\n')
+          );
+          return;
+        }
+        if (isNo(text)) {
+          await this.db.setPending(senderId, null);
+          await reply('Entendido, no publiqué tu ficha. Puedes retomarlo cuando quieras con *!registrar*.');
+          return;
+        }
+        await reply('Responde *SÍ* para publicar tu ficha o *NO* para cancelar. (Escribe *cancelar* para salir).');
+        return;
+      }
+      default:
+        await this.db.setPending(senderId, null);
+        await reply('Algo se desordenó con el registro. Escribe *!registrar* para comenzar de nuevo.');
+    }
+  }
+
+  // ------------------------- Comandos -------------------------
+
+  async handleCommand({ command, msg, chatId, isGroup, senderId, senderAltId = '', senderName, quote }) {
+    await this.markRead(msg.key);
+    const chatType = isGroup ? 'group' : 'dm';
+    const reply = (response, extra = {}) => {
+      return this.recordAndSend({
+        chatId,
+        chatType,
+        userId: senderId,
+        userName: senderName,
+        message: `!${command.name}${command.args ? ' ' + command.args : ''}`,
+        response,
+        topic: 'command',
+        category: 'general',
+        quote,
+        ...extra
+      });
+    };
+
+    switch (command.name) {
+      case 'menu':
+      case 'ayuda':
+        await reply(helpText(this.config.botName));
+        return;
+
+      case 'perfil': {
+        const profile = await this.db.getProfile(senderId);
+        const rep = await this.db.getReputation(senderId);
+        const provider = await this.db.getProviderByUser(senderId);
+        const lines = ['👤 *Tu perfil en INSE AI*'];
+        if (profile && (profile.name || profile.onboarding_complete)) {
+          lines.push(
+            `• Nombre: ${profile.name || '—'}`,
+            `• Certificación SEC: ${profile.certification || 'No indicada'}`,
+            `• Región: ${profile.region || 'No indicada'}`,
+            `• Especialidad: ${profile.specialty || 'No indicada'}`
+          );
+        } else {
+          lines.push('Aún no tienes perfil profesional. Cuando ingreses a un grupo o completes el registro, lo guardo aquí.');
+        }
+        lines.push('', `⚡ Reputación: ${rep?.voltios || 0} voltios — ${rep?.rank || 'Aprendiz'}`);
+        if (provider && provider.status === 'active') {
+          lines.push(
+            '',
+            `🏪 Proveedor verificado: *${provider.company || provider.name}* (${provider.category}, ${provider.region})${provider.is_pro ? ' ⭐ Pro' : ''} — ID ${provider.id}`
+          );
+        }
+        await reply(lines.join('\n'));
+        return;
+      }
+
+      case 'voltios':
+      case 'reputacion': {
+        const rep = await this.db.getReputation(senderId);
+        await reply(
+          [
+            '⚡ *Voltios de Comunidad*',
+            '',
+            `• Voltios: ${rep?.voltios || 0}`,
+            `• Rango: ${rep?.rank || 'Aprendiz'}`,
+            `• Puntaje de autoridad: ${Number(rep?.authority_score || 0).toFixed(1)}`,
+            `• Respuestas destacadas: ${rep?.answers_count || 0}`,
+            `• Gracias recibidas: ${rep?.thanks_count || 0}`,
+            '',
+            'Ganas voltios al aportar soluciones técnicas, compartir documentos oficiales y recibir 👍 en tus mensajes.'
+          ].join('\n')
+        );
+        return;
+      }
+
+      case 'rank': {
+        const top = await this.db.getTopExperts(5);
+        if (!top.length) {
+          await reply('Todavía no hay especialistas con voltios en la comunidad. ¡Sé el primero en aportar soluciones y aparecer en el ranking!');
+          return;
+        }
+        const mentions = [];
+        const medals = ['🥇', '🥈', '🥉', '4️⃣', '5️⃣'];
+        const lines = ['🏆 *Ranking de especialistas INSE AI*', ''];
+        top.forEach((e, i) => {
+          const jid = normalizeJid(e.user_id);
+          let name = e.display_name || e.name || 'Miembro';
+          if (security.isValidWaJid(jid)) {
+            mentions.push(jid);
+            name = security.mentionTag(jid);
+          }
+          lines.push(
+            `${medals[i] || '•'} ${name} — ${e.voltios} voltios · ${e.rank || 'Aprendiz'}${e.specialty ? ' · ' + e.specialty : ''}${e.region ? ' (' + e.region + ')' : ''}`
+          );
+        });
+        await reply(lines.join('\n'), { mentions });
+        return;
+      }
+
+      case 'proveedores':
+      case 'proveedor':
+        await this.handleProvidersCommand({ command, isGroup, senderId, reply });
+        return;
+
+      case 'registrar': {
+        const existing = await this.db.getProviderByUser(senderId);
+        const preface = existing
+          ? `Vamos a actualizar tu ficha actual (${existing.company || existing.name}) en el directorio de proveedores verificados.`
+          : undefined;
+        if (isGroup) {
+          await reply('📩 Te escribí por privado para registrar tu ficha de proveedor verificado.');
+          await this.startProviderFlow({ chatId: senderId, userId: senderId, senderName, preface });
+        } else {
+          await this.startProviderFlow({ chatId, userId: senderId, senderName, preface });
+        }
+        return;
+      }
+
+      case 'aprobar': {
+        if (!this.isAdminUser(senderId, senderAltId)) {
+          await reply('Solo un administrador puede aprobar proveedores Pro.');
+          return;
+        }
+        const id = Number(String(command.args || '').trim());
+        if (!Number.isFinite(id) || id <= 0) {
+          await reply('Uso: *!aprobar <ID>* (el ID aparece en la ficha del proveedor).');
+          return;
+        }
+        const p = await this.db.setProviderPro(id, 1, 'active');
+        if (!p) {
+          await reply(`No encontré al proveedor con ID ${id}.`);
+          return;
+        }
+        await reply(`✅ Proveedor #${p.id} (${p.company || p.name}) ahora es ⭐ *Proveedor Pro*.`);
+        const pj = normalizeJid(p.user_id || '');
+        if (security.isValidWaJid(pj)) {
+          await this.sendDM(
+            pj,
+            `🎉 ¡Buenas noticias! Tu ficha de proveedor *${p.company || p.name}* fue verificada y ahora tiene el distintivo ⭐ *Proveedor Pro* en el directorio de INSE AI.`
+          );
+        }
+        return;
+      }
+
+      case 'rechazar': {
+        if (!this.isAdminUser(senderId, senderAltId)) {
+          await reply('Solo un administrador puede retirar proveedores.');
+          return;
+        }
+        const id = Number(String(command.args || '').trim());
+        if (!Number.isFinite(id) || id <= 0) {
+          await reply('Uso: *!rechazar <ID>*');
+          return;
+        }
+        const p = await this.db.setProviderPro(id, 0, 'rejected');
+        if (!p) {
+          await reply(`No encontré al proveedor con ID ${id}.`);
+          return;
+        }
+        await reply(`🚫 Proveedor #${p.id} (${p.company || p.name}) fue retirado del directorio.`);
+        const pj = normalizeJid(p.user_id || '');
+        if (security.isValidWaJid(pj)) {
+          await this.sendDM(pj, 'Tu ficha de proveedor fue retirada del directorio de INSE AI. Si crees que es un error, contacta a un administrador del grupo.');
+        }
+        return;
+      }
+
+      case 'pendientes': {
+        if (!this.isAdminUser(senderId, senderAltId)) {
+          await reply('Solo un administrador puede ver los proveedores pendientes.');
+          return;
+        }
+        const list = await this.db.listPendingProviders();
+        if (!list.length) {
+          await reply('No hay proveedores pendientes de verificación.');
+          return;
+        }
+        const lines = ['📋 *Proveedores sin estado Pro*', ''];
+        for (const p of list) {
+          lines.push(
+            `#${p.id} · ${p.company || p.name} — ${p.category} · ${p.region}${p.status !== 'active' ? ' · ' + p.status : ''}`
+          );
+        }
+        lines.push('', 'Usa *!aprobar <ID>* para dar el estado Pro o *!rechazar <ID>* para retirar del directorio.');
+        await reply(lines.join('\n'));
+        return;
+      }
+
+      case 'estado': {
+        if (!this.isAdminUser(senderId, senderAltId)) {
+          await reply('Solo un administrador puede ver el estado del bot.');
+          return;
+        }
+        const stats = await this.db.getStats();
+        await reply(
+          [
+            '🤖 *Estado de INSE AI*',
+            '',
+            `• Motor de inteligencia: ${gemini.isConfigured() ? 'operativo' : 'sin configurar'}`,
+            `• Interactions registradas: ${stats.interactions}`,
+            `• Conocimiento: ${stats.knowledge} entradas (${stats.validatedKnowledge} validadas)`,
+            `• Proveedores: ${stats.providers}`,
+            `• Usuarios con reputación: ${stats.users}`,
+            `• Investigaciones pendientes: ${this.pendingResearch.size}`
+          ].join('\n')
+        );
+        return;
+      }
+
+      default:
+        await reply('Comando no reconocido. Escribe *!menu* para ver la lista de comandos.');
+    }
+  }
+
+  async handleProvidersCommand({ command, isGroup, senderId, reply }) {
+    const args = command.args || '';
+    let category = security.detectCategory(args);
+    if (category === 'general') category = null;
+    const region = security.extractRegion(args);
+
+    let providers = await this.db.findProviders({ category, region, limit: 5 });
+    if (!providers.length && (category || region)) {
+      providers = await this.db.findProviders({ limit: 5 });
+    }
+    if (!providers.length) {
+      await reply('Todavía no hay proveedores verificados en el directorio. Si eres instalador o proveedor, escribe *!registrar*.');
+      return;
+    }
+
+    const mentions = [];
+    const lines = ['🏪 *Proveedores verificados*', ''];
+    for (const p of providers.slice(0, 5)) {
+      const jid = normalizeJid(p.user_id || '');
+      let contact = p.phone || 'por definir';
+      if (security.isValidWaJid(jid)) {
+        mentions.push(jid);
+        contact = security.mentionTag(jid);
+      }
+      lines.push(`• *${p.company || p.name}* — ${p.category} · ${p.region}${p.comuna ? ' (' + p.comuna + ')' : ''}${p.is_pro ? ' ⭐ Pro' : ''}`);
+      if (p.specialization) lines.push(`  🔧 ${p.specialization}`);
+      if (p.certification) lines.push(`  🎖️ ${p.certification}`);
+      lines.push(`  📞 ${contact}`, '');
+    }
+    const textOut = lines.join('\n').trim();
+
+    if (isGroup) {
+      await reply('📩 Te envié la lista de proveedores verificados por privado. Los contactos solo se comparten por mensaje directo.');
+      await this.sendDM(senderId, textOut, { mentions });
+    } else {
+      await reply(textOut, { mentions });
+    }
+  }
+
+  // ------------------------- Investigación autónoma web -------------------------
+
+  scheduleResearch({ chatId, userId, userName, question, askMessageId, category, region }) {
+    if (!gemini.isConfigured()) return;
+    const key = `${chatId}:${askMessageId}`;
+    if (this.pendingResearch.has(key)) return;
+    const timer = setTimeout(() => {
+      this.pendingResearch.delete(key);
+      this.runResearchAndDM({ userId, userName, question, category, region, groupChatId: chatId, askMessageId }).catch((err) =>
+        this.logger.warn({ err: err?.message }, 'Error en investigación autónoma')
+      );
+    }, this.config.researchTimeoutMs);
+    if (timer.unref) timer.unref();
+    this.pendingResearch.set(key, { chatId, userId, userName, question, askMessageId, category, region, timer });
+    this.logger.info({ chatId, userId, timeoutMs: this.config.researchTimeoutMs }, 'Investigación autónoma programada');
+  }
+
+  async runResearchAndDM({ userId, userName, question, category, region, groupChatId = null, askMessageId = null }) {
+    void region;
+    void askMessageId;
+    if (!gemini.isConfigured()) return;
+
+    let research;
+    try {
+      research = await gemini.researchWeb({ question });
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'La investigación web falló');
+      return;
+    }
+
+    const text = (research?.text || '').trim();
+    const sources = research?.sources || [];
+    if (!text || (!sources.length && gemini.isNoSpecifiedAnswer(text))) {
+      this.logger.info({ userId }, 'Investigación web sin resultados confiables');
+      return;
+    }
+
+    const safeQuestion = question.length > 140 ? question.slice(0, 137) + '…' : question;
+    const lines = [
+      '🔎 *Investigación INSE AI*',
+      groupChatId ? `Sobre tu consulta en el grupo: «${safeQuestion}»` : `Sobre tu consulta: «${safeQuestion}»`,
+      '',
+      text
+    ];
+    if (sources.length) {
+      lines.push('', '📎 *Fuentes:*');
+      for (const s of sources.slice(0, 5)) {
+        lines.push(`• ${s.title ? s.title + ' — ' : ''}${s.uri}`);
+      }
+    }
+    const response = security.filterOutput(lines.join('\n'), security.getSecretValues());
+    await this.sendDM(userId, response);
+    try {
+      await this.db.logInteraction({
+        chatId: userId,
+        chatType: 'dm',
+        userId,
+        userName: userName || '',
+        message: question,
+        response,
+        topic: 'research',
+        category: category || 'general',
+        answeredBy: 'web_research'
+      });
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'No se pudo registrar la investigación');
+    }
+  }
+
+  // ------------------------- Feedback reactivo (👍 / 👎) -------------------------
+
+  async onReactions(reactions) {
+    if (!Array.isArray(reactions)) return;
+    for (const r of reactions) {
+      if (!r) continue;
+      const targetKey = r.key || null;
+      const reaction = r.reaction || {};
+      const reactionKey = reaction.key || {};
+      const chatId = reactionKey.remoteJid || targetKey?.remoteJid || '';
+      if (!chatId) continue;
+      const isGroup = isGroupJid(chatId);
+      const reactorRaw = isGroup ? reactionKey.participant || reactionKey.remoteJid || '' : reactionKey.remoteJid || '';
+      await this.react({
+        chatId,
+        targetKey,
+        emoji: reaction.text || '',
+        reactorId: normalizeJid(reactorRaw),
+        reactorName: ''
+      });
+    }
+  }
+
+  async react({ chatId, targetKey, emoji, reactorId }) {
+    if (!emoji || !targetKey?.id || !reactorId || !chatId) return;
+    if (this.botJidsList().includes(reactorId)) return;
+    const dedupeKey = `${chatId}:${targetKey.id}:${reactorId}:${emoji}`;
+    if (this.reactionSeen.has(dedupeKey)) return;
+    this.reactionSeen.set(dedupeKey, Date.now());
+
+    const positive = POSITIVE_REACTIONS.includes(emoji) || emoji.includes('👍') || emoji.includes('❤');
+    const negative = NEGATIVE_REACTIONS.includes(emoji) || emoji.includes('👎');
+    if (!positive && !negative) return;
+    const isGroup = isGroupJid(chatId);
+
+    // 1) ¿La reacción apunta a un mensaje de INSE AI?
+    let interaction = null;
+    try {
+      interaction = await this.db.getInteractionByBotMessage(targetKey.id);
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'No se pudo buscar la interacción del mensaje reaccionado');
+    }
+    if (interaction) {
+      if (positive) {
+        await this.db.setFeedback(interaction.id, 'like');
+        try {
+          if (interaction.response) {
+            const { entry } = await this.db.addKnowledge({
+              question: interaction.message,
+              answer: interaction.response,
+              source: 'user_feedback',
+              category: interaction.category || 'general'
+            });
+            if (entry) await this.db.voteKnowledge(entry.question, 'like');
+          }
+        } catch (err) {
+          this.logger.warn({ err: err?.message }, 'No se pudo guardar conocimiento desde 👍');
+        }
+      } else {
+        await this.db.setFeedback(interaction.id, 'dislike');
+        try {
+          await this.db.voteKnowledge(interaction.message, 'dislike');
+        } catch (_) {
+          /* no crítico */
+        }
+        this.handleNegativeFeedback(interaction).catch((err) =>
+          this.logger.warn({ err: err?.message }, 'Error en automejora por 👎')
+        );
+      }
+      return;
+    }
+
+    // 2) ¿👍 a un aporte de otro miembro del grupo? → Voltios por "gracias"
+    if (positive && isGroup) {
+      const author = this.recentAuthors.get(targetKey.id);
+      if (!author || author.chatId !== chatId || author.userId === reactorId) return;
+      const pointKey = `${chatId}:${targetKey.id}:${reactorId}`;
+      if (this.reactionPointsSeen.has(pointKey)) return;
+      this.reactionPointsSeen.set(pointKey, Date.now());
+      try {
+        await this.db.addVoltios({ userId: author.userId, name: author.name, points: 10, isThanks: true });
+        this.logger.info({ author: author.userId, points: 10 }, 'Voltios otorgados por 👍 a un aporte de la comunidad');
+      } catch (err) {
+        this.logger.warn({ err: err?.message }, 'No se pudieron sumar voltios por reacción');
+      }
+    }
+  }
+
+  async handleNegativeFeedback(interaction) {
+    let improved = null;
+    try {
+      improved = await gemini.improveFromFeedback({
+        question: interaction.message,
+        answer: interaction.response,
+        feedback: 'dislike'
+      });
+    } catch (err) {
+      this.logger.warn({ err: err?.message }, 'No se pudo generar corrección automática');
+    }
+    if (improved) {
+      try {
+        await this.db.addKnowledge({
+          question: improved.question,
+          answer: improved.answer,
+          source: 'correction',
+          category: improved.category
+        });
+      } catch (err) {
+        this.logger.warn({ err: err?.message }, 'No se pudo guardar la corrección');
+      }
+    }
+
+    const owner = this.config.ownerNumbers[0];
+    if (owner) {
+      const trim = (s, n = 280) => String(s || '').replace(/\s+/g, ' ').slice(0, n);
+      const notice = [
+        '📉 *Feedback negativo en INSE AI*',
+        '',
+        `• Pregunta: ${trim(interaction.message)}`,
+        `• Respuesta: ${trim(interaction.response)}`,
+        `• Chat: ${interaction.chat_id}`
+      ];
+      if (improved) notice.push('', 'Propuse y guardé esta corrección en la base de conocimiento:', trim(improved.answer, 400));
+      await this.sendDM(owner + '@s.whatsapp.net', notice.join('\n'));
+    }
+  }
+
+  // ------------------------- Onboarding de nuevos miembros -------------------------
+
+  async onGroupParticipantsUpdate(update) {
+    if (!update || !update.id) return;
+    if (update.action !== 'add') return;
+    const chatId = update.id;
+    if (!isGroupJid(chatId)) return;
+    if (this.config.allowedGroups.length && !this.config.allowedGroups.includes(chatId)) return;
+
+    const participants = Array.isArray(update.participants) ? update.participants : [];
+    if (!participants.length) return;
+
+    const meta = await this.getGroupMeta(chatId);
+    const groupName = meta?.subject || 'el grupo';
+    const joins = this.recentJoins.get(chatId) || [];
+
+    for (const raw of participants) {
+      const p = normalizeJid(raw);
+      if (!p || this.botJidsList().includes(p)) continue;
+
+      joins.push({ userId: p, ts: Date.now(), awarded: false });
+      this.recentJoins.set(chatId, joins);
+
+      const mention = security.mentionTag(p);
+      const welcome = [
+        `👋 ¡Bienvenido/a, ${mention}!`,
+        '',
+        'Soy *INSE AI*, el asistente del grupo. Puedes consultarme sobre instalaciones eléctricas, normativa SEC y Pliegos Técnicos RIC.',
+        'Te escribí por privado para hacerte unas preguntas rápidas y armar tu perfil profesional.',
+        'Recuerda: aquí no se permiten enlaces externos ni contactos personales. Si ofreces servicios, regístrate como proveedor verificado con *!registrar*.'
+      ].join('\n');
+      try {
+        await this.sendHuman(chatId, welcome, { mentions: [p] });
+      } catch (err) {
+        this.logger.warn({ err: err?.message }, 'No se pudo enviar la bienvenida');
+      }
+
+      if (this.config.welcomeDm && this.config.onboardingOnAdd) {
+        try {
+          await this.startOnboardingDM({ userId: p, senderName: '', groupName });
+        } catch (err) {
+          this.logger.warn({ err: err?.message, participant: p }, 'No se pudo iniciar el onboarding por DM');
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Utilidades de módulo
+// ---------------------------------------------------------------------------
+
+function todayKey() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+// ---------------------------------------------------------------------------
+// Arranque
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+  const config = loadConfig();
+
+  if (!fs.existsSync(config.sessionsDir)) fs.mkdirSync(config.sessionsDir, { recursive: true });
+
+  const db = new Database(config.dbPath);
+  await db.init();
+  logger.info({ db: config.dbPath, driver: db.driver, sessions: config.sessionsDir }, 'Base de datos lista');
+
+  const bot = new InseBot({ db, config, logger });
+  await bot.start();
+
+  const shutdown = async (signal) => {
+    logger.info({ signal }, 'Apagando INSE AI...');
+    try {
+      await bot.stop();
+    } catch (_) {
+      /* noop */
+    }
+    process.exit(0);
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => logger.error({ reason: reason?.stack || reason }, 'Unhandled rejection'));
+  process.on('uncaughtException', (err) => logger.error({ err: err?.stack || err }, 'Uncaught exception'));
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    // eslint-disable-next-line no-console
+    console.error('No se pudo iniciar INSE AI:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  InseBot,
+  loadConfig,
+  helpText,
+  // helpers exportados para pruebas
+  normalizeJid,
+  isGroupJid,
+  isStatusBroadcast,
+  unwrapContent,
+  extractContent,
+  getContextInfo,
+  jidDigits,
+  onlyDigits,
+  _internals: {
+    POSITIVE_REACTIONS,
+    NEGATIVE_REACTIONS,
+    GREETING_REGEX,
+    THANKS_REGEX
+  }
+};
+
