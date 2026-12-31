@@ -3249,14 +3249,6 @@ async function main() {
   process.on('uncaughtException', (err) => logger.error({ err: err?.stack || err }, 'Uncaught exception'));
 }
 
-if (require.main === module) {
-  main().catch((err) => {
-    // eslint-disable-next-line no-console
-    console.error('No se pudo iniciar INSE AI:', err);
-    process.exit(1);
-  });
-}
-
 module.exports = {
   InseBot,
   loadConfig,
@@ -3277,4 +3269,12 @@ module.exports = {
     THANKS_REGEX
   }
 };
+
+if (require.main === module) {
+  main().catch((err) => {
+    // eslint-disable-next-line no-console
+    console.error('No se pudo iniciar INSE AI:', err);
+    process.exit(1);
+  });
+}
 

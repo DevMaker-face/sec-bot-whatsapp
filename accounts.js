@@ -24,7 +24,6 @@
 const fs = require('fs');
 const path = require('path');
 const { Database, DEFAULT_DB_FILE } = require('./database');
-const InseBot = require('./index').InseBot;
 const security = require('./security');
 
 const ACCOUNTS_FILE = path.join(__dirname, 'accounts.json');
@@ -124,6 +123,8 @@ function loadAccounts() {
  */
 async function createBot(account) {
   ensureDir(account.config.sessionsDir);
+  // Require perezoso para romper la dependencia circular index.js <-> accounts.js.
+  const { InseBot } = require('./index');
   const db = new Database(account.config.dbPath);
   await db.init();
   const bot = new InseBot({ db, config: account.config });
