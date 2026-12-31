@@ -14,8 +14,14 @@ grupos, hace matchmaking comercial y mantiene un directorio de proveedores verif
 - **Moderación activa**: borra enlaces externos y contactos (vcards) no autorizados en
   grupos, avisa discretamente y escribe por DM al infractor ofreciéndole registrarse
   como proveedor verificado.
-- **Onboarding por DM**: al añadir miembros al grupo envía bienvenida pública y una
-  entrevista breve (nombre, certificación SEC, región, especialidad).
+- **Onboarding por DM**: al añadir miembros al grupo envía una bienvenida breve en el grupo
+  y una entrevista conversacional por privado (nombre, certificación SEC, región,
+  especialidad), con mensajes cortos y una pregunta a la vez. Cuenta un poco de qué trata el
+  grupo, al terminar pregunta de forma natural si quiere registrarse como proveedor y espera
+  su respuesta (sí inicia el registro guiado, no sigue como miembro); si el usuario cierra o
+  da por terminada la conversación («gracias, eso es todo», «chao», «no gracias»...) se
+  despide sin más preguntas, y si cambia de tema se suelta la entrevista y se atiende lo que
+  pide.
 - **UX humana**: marca leído, presencia `composing`, retrasos dinámicos y respuestas
   divididas en burbujas.
 - **Interacción por intención (sin comandos)**: en grupos no hace falta etiquetar al bot ni

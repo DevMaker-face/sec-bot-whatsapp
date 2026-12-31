@@ -253,6 +253,18 @@ function isCancel(text) {
   return /^(cancelar|salir|detener|parar|abortar|cancel)$/.test(normAnswer(text));
 }
 
+const CONVERSATION_END_PATTERNS = [
+  /^(gracias|muchas gracias|gracias por todo|gracias a ti|se agradece|thanks|ok gracias|vale gracias|perfecto gracias|genial gracias|listo gracias|excelente gracias)( por (la|tu) (ayuda|info|informacion|onda))?$/,
+  /^(gracias[, ]*)?(eso es todo|eso seria todo|es todo|nada mas|nada mas por ahora|listo|listo eso|ya esta|ya es todo|suficiente|basta|basta por ahora|por ahora nada|por ahora no|no por ahora|dejalo asi|dejalo|no gracias|no quiero|no quiero seguir|no quiero responder|no quiero mas|prefiero no|no me interesa|chao|chau|adios|hasta luego|hasta pronto|nos vemos|me voy|tengo que irme|hablamos despues|despues hablamos|manana seguimos|manana hablamos|lo vemos despues|luego|hasta manana)([, ]*gracias)?$/
+];
+
+/** ¿El usuario cierra o da por terminada la conversación? ("gracias, eso es todo", "chao", "no gracias"...). */
+function isConversationEnd(text) {
+  const norm = normAnswer(text);
+  if (!norm) return false;
+  return CONVERSATION_END_PATTERNS.some((re) => re.test(norm));
+}
+
 function helpText(botName = 'INSE AI') {
   return [
     `🤖 *${botName}* — Asistente para instaladores eléctricos SEC (Chile)`,
@@ -1754,8 +1766,8 @@ class InseBot {
     if (!isGroup) {
       const pending = await this.db.getPending(senderId);
       if (pending && pending.flow) {
-        await this.handlePendingFlow({ pending, chatId, senderId, senderName, text });
-        return;
+        const handled = await this.handlePendingFlow({ pending, chatId, senderId, senderName, text });
+        if (handled !== false) return;
       }
     }
 
@@ -2198,18 +2210,17 @@ class InseBot {
         response: 'Listo, cancelé el proceso. Cuando quieras retomarlo, pídemelo en tus palabras o escribe *!menu*.',
         topic: 'flow_cancelled'
       });
-      return;
+      return true;
     }
     switch (pending.flow) {
       case 'onboarding':
-        await this.handleOnboardingStep({ pending, chatId, senderId, senderName, text: clean });
-        return;
+        return this.handleOnboardingStep({ pending, chatId, senderId, senderName, text: clean });
       case 'provider_offer':
         await this.handleProviderOfferAnswer({ pending, chatId, senderId, senderName, text: clean });
-        return;
+        return true;
       case 'provider_registration':
         await this.handleProviderRegistrationStep({ pending, chatId, senderId, senderName, text: clean });
-        return;
+        return true;
       default:
         await this.db.setPending(senderId, null);
         await this.logFlowReply({
@@ -2220,6 +2231,7 @@ class InseBot {
           response: 'Perdí el hilo de ese proceso. Pregúntame en tus palabras o escribe *!menu* para ver lo que puedo hacer.',
           topic: 'flow_unknown'
         });
+        return true;
     }
   }
 
@@ -2240,12 +2252,18 @@ class InseBot {
     const safeGroup = groupName ? String(groupName).replace(/[*_~`]/g, '').slice(0, 60) : '';
     const intro = [
       `¡Hola${senderName ? ' ' + senderName : ''}! 👋 Soy *INSE AI*, el asistente${safeGroup ? ` del grupo *${safeGroup}*` : ''}.`,
-      '',
-      'Te haré 4 preguntas rápidas para armar tu perfil profesional (te toma menos de un minuto).',
-      '',
-      '1/4 · ¿Cuál es tu nombre?'
-    ].join('\n');
+      safeGroup
+        ? 'En el grupo compartimos dudas de instalaciones eléctricas y normativa SEC entre colegas.'
+        : 'Te ayudo con dudas de instalaciones eléctricas, normativa SEC y trámites entre colegas.',
+      'Para conocernos, ¿cómo te llamas?'
+    ].join('\n\n');
     await this.sendDM(userId, intro);
+  }
+
+  async endOnboardingEarly({ chatId, senderId, senderName, text, profile, response }) {
+    await this.db.setPending(senderId, null);
+    await this.logFlowReply({ chatId, senderId, senderName, message: text, response, topic: 'onboarding' });
+    void profile;
   }
 
   async handleOnboardingStep({ pending, chatId, senderId, senderName, text }) {
@@ -2254,63 +2272,110 @@ class InseBot {
     const reply = (response) =>
       this.logFlowReply({ chatId, senderId, senderName, message: text, response, topic: 'onboarding' });
 
+    // El usuario cierra o da por terminada la conversación: se respeta y no se
+    // le siguen haciendo preguntas (lo avanzado queda guardado en su perfil).
+    if (step <= 3 && isConversationEnd(text)) {
+      await this.endOnboardingEarly({
+        chatId,
+        senderId,
+        senderName,
+        text,
+        profile,
+        response: `Sin problema${profile.name ? ', ' + profile.name : ''}. Guardé lo que me contaste; cuando quieras seguimos por aquí. ¡Buen día!`
+      });
+      return true;
+    }
+
     if (step === 0) {
       const name = text.slice(0, 80);
       if (name.length < 2) {
         await reply('Necesito un nombre válido. ¿Cómo te llamas?');
-        return;
+        return true;
       }
       await this.db.upsertProfile(senderId, { name, onboarding_step: 1 });
       await this.db.setPending(senderId, { flow: 'onboarding', step: 1 });
       await reply(
-        `Encantado de conocerte, ${name}. 👋\n\n2/4 · ¿Qué certificación SEC tienes? (ej: TE1, TE2, TE3, Clase A, Clase B, Clase C, Clase D, o escribe "ninguna")`
+        `Encantado de conocerte, ${name}. 👋 ¿Qué certificación SEC tienes? (ej: TE1, TE2, TE3, Clase A-D o «ninguna»)`
       );
-      return;
+      return true;
     }
 
     if (step === 1) {
       const certification = text.slice(0, 80);
       await this.db.upsertProfile(senderId, { certification, onboarding_step: 2 });
       await this.db.setPending(senderId, { flow: 'onboarding', step: 2 });
-      await reply('3/4 · ¿En qué región de Chile trabajas? (ej: Metropolitana, Valparaíso, Biobío...)');
-      return;
+      await reply('Bien. ¿En qué región de Chile trabajas? (ej: Metropolitana, Valparaíso, Biobío...)');
+      return true;
     }
 
     if (step === 2) {
       const region = security.extractRegion(text);
       if (!region) {
         await reply('No reconocí la región. Escríbela de nuevo, por favor.\nRegiones: ' + security.REGION_NAMES.join(', ') + '.');
-        return;
+        return true;
       }
       await this.db.upsertProfile(senderId, { region, onboarding_step: 3 });
       await this.db.setPending(senderId, { flow: 'onboarding', step: 3 });
       await reply(
-        `Perfecto, ${region} 🇨🇱.\n\n4/4 · ¿Cuál es tu especialidad principal? (ej: instalaciones domiciliarias, tableros eléctricos, energía solar, motores, automatización, certificación TE1...)`
+        `Perfecto, ${region} 🇨🇱. ¿A qué te dedicas principalmente? (ej: instalaciones domiciliarias, tableros, energía solar, automatización...)`
       );
-      return;
+      return true;
     }
 
-    // step === 3 → completar perfil
-    const specialty = text.slice(0, 120);
-    await this.db.upsertProfile(senderId, { specialty, onboarding_step: 99, onboarding_complete: 1 });
-    await this.db.setPending(senderId, null);
-    await this.db
-      .addVoltios({ userId: senderId, name: profile.name || senderName, points: 5 })
-      .catch((err) => this.logger.warn({ err: err?.message }, 'Error sumando voltios por perfil'));
+    if (step === 3) {
+      // Completar perfil
+      const specialty = text.slice(0, 120);
+      await this.db.upsertProfile(senderId, { specialty, onboarding_step: 4, onboarding_complete: 1 });
+      await this.db.setPending(senderId, { flow: 'onboarding', step: 4 });
+      await this.db
+        .addVoltios({ userId: senderId, name: profile.name || senderName, points: 5 })
+        .catch((err) => this.logger.warn({ err: err?.message }, 'Error sumando voltios por perfil'));
 
-    const summary = [
-      `✅ ¡Perfil listo${profile.name ? ', ' + profile.name : ''}!`,
-      '',
-      `• Certificación SEC: ${profile.certification || 'No indicada'}`,
-      `• Región: ${profile.region || 'No indicada'}`,
-      `• Especialidad: ${specialty}`,
-      '',
-      'Con esto ya participas en la comunidad y sumas *Voltios* cuando ayudas a otros.',
-      '',
-      '¿Ofreces servicios y quieres aparecer en el directorio de *proveedores verificados*? Dime «quiero registrarme como proveedor» (o escribe *!registrar*) y te guío.',
-      'No necesitas comandos: pregúntame en tus palabras lo que necesites (o escribe *!menu* para ver la ayuda).'
-    ].join('\n');
-    await reply(summary);
+      const bits = [
+        profile.certification && `certificación ${profile.certification}`,
+        profile.region,
+        specialty && specialty !== 'general' ? specialty : null
+      ].filter(Boolean);
+      const done = `¡Listo${profile.name ? ', ' + profile.name : ''}! ✅ Ya tienes tu perfil en la comunidad${bits.length ? ` (${bits.join(', ')})` : ''}.`;
+      const askProvider =
+        'Cuéntame, ¿ofreces servicios como instalador y te gustaría aparecer en el directorio de proveedores verificados? Si quieres, te guío para registrarte.';
+      await reply(`${done}\n\n${askProvider}`);
+      return true;
+    }
+
+    // step === 4 → espera la respuesta sobre registrarse como proveedor
+    if (isYes(text)) {
+      await this.startProviderFlow({
+        chatId,
+        userId: senderId,
+        senderName,
+        preface: '¡Genial! Vamos a crear tu ficha de proveedor verificado.'
+      });
+      return true;
+    }
+    if (isNo(text) || isConversationEnd(text)) {
+      await this.endOnboardingEarly({
+        chatId,
+        senderId,
+        senderName,
+        text,
+        profile,
+        response:
+          'Perfecto, sigues como miembro de la comunidad. Cuando quieras ofrecer tus servicios, escríbeme «quiero registrarme como proveedor» y te guío.'
+      });
+      return true;
+    }
+    // ¿Pregunta sobre el registro/directorio? Responder breve y seguir esperando.
+    const norm = security.normalizeText(text);
+    if (/proveedor|directorio|registr|como funciona|que es|que significa|para que/.test(norm)) {
+      await reply(
+        'El directorio reúne a instaladores verificados del grupo: cuando alguien busca un proveedor, le recomiendo el que mejor calza y le comparto tu contacto solo por privado.\n\n¿Te gustaría registrarte? Dime «sí» o «no».'
+      );
+      return true;
+    }
+    // Cambió de tema o cerró: se suelta el flujo y se atiende su mensaje normal.
+    await this.db.setPending(senderId, null);
+    return false;
   }
 
   // ---------- Oferta de registro tras moderación ----------
@@ -3008,13 +3073,14 @@ class InseBot {
       this.recentJoins.set(chatId, joins);
 
       const mention = security.mentionTag(p);
-      const welcome = [
-        `👋 ¡Bienvenido/a, ${mention}!`,
-        '',
-        'Soy *INSE AI*, el asistente del grupo. Puedes consultarme sobre instalaciones eléctricas, normativa SEC y Pliegos Técnicos RIC.',
-        'Te escribí por privado para hacerte unas preguntas rápidas y armar tu perfil profesional.',
-        'Recuerda: aquí no se permiten enlaces externos ni contactos personales. Si ofreces servicios, dime «quiero registrarme como proveedor» y te guío para aparecer en el directorio verificado.'
-      ].join('\n');
+      const welcomeParts = [
+        `👋 ¡Bienvenido/a, ${mention}! Soy *INSE AI*, el asistente del grupo.`,
+        'Aquí compartimos dudas de instalaciones eléctricas y normativa SEC entre colegas (sin enlaces externos ni contactos personales, por favor).'
+      ];
+      if (this.config.welcomeDm && this.config.onboardingOnAdd) {
+        welcomeParts.push('Te escribí por privado para conocerte.');
+      }
+      const welcome = welcomeParts.join('\n\n');
       try {
         await this.sendHuman(chatId, welcome, { mentions: [p] });
       } catch (err) {

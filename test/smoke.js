@@ -598,8 +598,14 @@ async function main() {
     const groupWelcome = fresh.find((s) => s.jid === GROUP_JID);
     assert.ok(groupWelcome, 'Sin bienvenida en el grupo');
     assert.ok(groupWelcome.content.mentions.includes(NEW_MEMBER));
-    const dmIntro = fresh.filter((s) => s.jid === NEW_MEMBER).map((s) => s.content.text || '').join('\n');
-    assert.ok(dmIntro.includes('1/4'), 'DM sin primera pregunta: ' + dmIntro);
+    const dmMsgList = fresh.filter((s) => s.jid === NEW_MEMBER);
+    const dmIntro = dmMsgList.map((s) => s.content.text || '').join('\n');
+    assert.ok(dmIntro.includes('¿cómo te llamas?'), 'DM sin primera pregunta: ' + dmIntro);
+    assert.ok(dmIntro.includes('normativa SEC'), 'No contó de qué trata el grupo: ' + dmIntro);
+    assert.ok(!dmIntro.includes('1/4'), 'El onboarding no debe sonar a formulario numerado');
+    for (const s of dmMsgList) {
+      assert.ok((s.content.text || '').length <= 260, 'Mensaje de onboarding demasiado largo (monólogo): ' + s.content.text);
+    }
     let pending = await db.getPending(NEW_MEMBER);
     assert.strictEqual(pending.flow, 'onboarding');
 
@@ -613,6 +619,17 @@ async function main() {
     assert.strictEqual(profile.region, 'Valparaíso');
     assert.strictEqual(profile.specialty, 'tableros eléctricos');
     assert.strictEqual(profile.onboarding_complete, 1);
+    // Tras la entrevista queda esperando la respuesta sobre ser proveedor
+    pending = await db.getPending(NEW_MEMBER);
+    assert.strictEqual(pending.flow, 'onboarding');
+    assert.strictEqual(pending.step, 4);
+    const doneReply = botSock.sent
+      .filter((s) => s.jid === NEW_MEMBER)
+      .slice(-2)
+      .map((s) => s.content.text || '')
+      .join('\n');
+    assert.ok(doneReply.includes('proveedores verificados'), 'No preguntó por registrarse como proveedor: ' + doneReply);
+    await bot.handleIncoming(dmMsg(NEW_MEMBER, 'no, gracias'));
     assert.strictEqual(await db.getPending(NEW_MEMBER), null);
     const rep = await db.getReputation(NEW_MEMBER);
     assert.ok(rep.voltios >= 5);
@@ -629,6 +646,75 @@ async function main() {
     assert.strictEqual(pending.step, 2);
     await bot.handleIncoming(dmMsg(NEW_MEMBER, 'cancelar'));
     assert.strictEqual(await db.getPending(NEW_MEMBER), null);
+  });
+
+  await test('onboarding: pregunta natural por registrarse como proveedor y espera el sí/no', async () => {
+    const DIR_USER = '56977777777@s.whatsapp.net';
+    await bot.startOnboardingDM({ userId: DIR_USER, senderName: '', groupName: 'Instaladores SEC Prueba' });
+    let pending = await db.getPending(DIR_USER);
+    assert.strictEqual(pending.step, 0);
+    for (const a of ['Andrea', 'TE1', 'Biobío', 'motores eléctricos']) {
+      // eslint-disable-next-line no-await-in-loop
+      await bot.handleIncoming(dmMsg(DIR_USER, a));
+    }
+    pending = await db.getPending(DIR_USER);
+    assert.strictEqual(pending.flow, 'onboarding');
+    assert.strictEqual(pending.step, 4);
+    const dmTexts = textsSentTo(botSock, DIR_USER);
+    const offer = dmTexts.slice(-1)[0] || '';
+    assert.ok(/proveedores verificados/.test(offer) && /¿/.test(offer), 'Pregunta de proveedor poco natural: ' + offer);
+    assert.ok(offer.length <= 320, 'La pregunta final no debe ser un monólogo: ' + offer.length);
+
+    const before = botSock.sent.length;
+    await bot.handleIncoming(dmMsg(DIR_USER, 'sí, me interesa'));
+    pending = await db.getPending(DIR_USER);
+    assert.strictEqual(pending.flow, 'provider_registration');
+    const startMsg = botSock.sent
+      .slice(before)
+      .filter((s) => s.jid === DIR_USER)
+      .map((s) => s.content.text || '')
+      .join('\n');
+    assert.ok(startMsg.includes('ficha') || startMsg.includes('proveedor'), 'No inició el registro guiado: ' + startMsg);
+    await bot.handleIncoming(dmMsg(DIR_USER, 'cancelar'));
+    assert.strictEqual(await db.getPending(DIR_USER), null);
+  });
+
+  await test('onboarding: entiende cuando el usuario da por terminada la conversación', async () => {
+    const END_USER = '56988888888@s.whatsapp.net';
+    await bot.startOnboardingDM({ userId: END_USER, senderName: '', groupName: 'Instaladores SEC Prueba' });
+    await bot.handleIncoming(dmMsg(END_USER, 'Marco'));
+    assert.strictEqual((await db.getPending(END_USER)).step, 1);
+    const before = botSock.sent.length;
+    await bot.handleIncoming(dmMsg(END_USER, 'gracias, eso es todo'));
+    assert.strictEqual(await db.getPending(END_USER), null, 'Debió cerrar la entrevista');
+    const closing = botSock.sent
+      .slice(before)
+      .filter((s) => s.jid === END_USER)
+      .map((s) => s.content.text || '')
+      .join('\n');
+    assert.ok(closing.length > 0 && !closing.includes('¿'), 'Al cerrar no debe seguir preguntando: ' + closing);
+    const profile = await db.getProfile(END_USER);
+    assert.strictEqual(profile.name, 'Marco');
+    assert.strictEqual(profile.onboarding_complete, 0);
+    // También se entiende el cierre en la pregunta de proveedor
+    await db.setPending(END_USER, { flow: 'onboarding', step: 4 });
+    await bot.handleIncoming(dmMsg(END_USER, 'no quiero, chao'));
+    assert.strictEqual(await db.getPending(END_USER), null);
+  });
+
+  await test('onboarding: si el usuario cambia de tema, se suelta la entrevista y se atiende lo que pide', async () => {
+    const TOPIC_USER = '56977777778@s.whatsapp.net';
+    await db.upsertProfile(TOPIC_USER, { name: 'Fernanda', onboarding_step: 4, onboarding_complete: 1 });
+    await db.setPending(TOPIC_USER, { flow: 'onboarding', step: 4 });
+    const before = botSock.sent.length;
+    await bot.handleIncoming(dmMsg(TOPIC_USER, '¿Cuántos voltios tengo?'));
+    assert.strictEqual(await db.getPending(TOPIC_USER), null);
+    const reply = botSock.sent
+      .slice(before)
+      .filter((s) => s.jid === TOPIC_USER)
+      .map((s) => s.content.text || '')
+      .join('\n');
+    assert.ok(reply.includes('Voltios de Comunidad'), 'No atendió el cambio de tema: ' + reply);
   });
 
   await test('feedback 👍/👎 sobre respuestas del bot + automejora y voltios por reacciones', async () => {
