@@ -335,7 +335,7 @@ async function renderQr(text) {
   if (!text || !QRCode) return null;
   if (qrCache.text === text) return qrCache.dataUrl;
   try {
-    const dataUrl = await QRCode.toDataURL(text, { width: 280, margin: 1 });
+    const dataUrl = await QRCode.toDataURL(text, { width: 350, margin: 2 });
     qrCache = { text, dataUrl };
     return dataUrl;
   } catch (_) {
