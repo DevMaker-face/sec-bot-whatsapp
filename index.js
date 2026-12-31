@@ -962,6 +962,10 @@ class InseBot {
 
       // Gamificación por aportes (soluciones, bienvenidas, documentos)
       await this.creditContributions({ chatId, senderId, senderName, text, contextInfo });
+
+      // Cola de onboarding: si el usuario escribió en el grupo y aún no
+      // completó (ni canceló) la entrevista, se le envía el DM para iniciarla.
+      await this.tryResumeOnboardingDM(chatId, senderId, senderName);
     }
 
     const isDM = !isGroup;
@@ -2423,6 +2427,47 @@ class InseBot {
     await this.logFlowReply({ chatId, senderId, senderName, message: text, response, topic: 'onboarding' });
     this.setOnboardingStatus(chatId, senderId, 'cancelled', null, null);
     void profile;
+  }
+
+  /**
+   * Cola de onboarding por mensaje en grupo: si un usuario se unió al grupo pero
+   * no completó la entrevista, y escribe algo en el grupo, se le envía el DM para
+   * iniciar/reanudar la entrevista. Con cooldown de 24h para no hacer spam.
+   * Devuelve true si se (re)inició la entrevista por DM.
+   */
+  async tryResumeOnboardingDM(chatId, userId, senderName) {
+    const status = this.getOnboardingStatus(chatId, userId);
+    if (!status) return false;
+    if (status.status === 'completed' || status.status === 'cancelled') return false;
+
+    // Cooldown: no reenviar DM de onboarding más de una vez cada 24h por usuario
+    const cdKey = `onboarding:${userId}`;
+    const now = Date.now();
+    const last = this.dmCooldown.get(cdKey);
+    const cooldownMs = 24 * 60 * 60 * 1000;
+    if (last && now - last < cooldownMs) return false;
+
+    // Si ya hay un flujo de onboarding activo en pending, no duplicar
+    try {
+      const pending = await this.db.getPending(userId);
+      if (pending && pending.flow === 'onboarding') return false;
+    } catch (_) {
+      /* si falla la lectura de pending, igual intentamos iniciar */
+    }
+
+    const meta = await this.getGroupMeta(chatId);
+    const groupName = meta?.subject || 'el grupo';
+
+    this.setOnboardingStatus(chatId, userId, 'started', 0, groupName);
+    this.dmCooldown.set(cdKey, now);
+
+    try {
+      await this.startOnboardingDM({ userId, senderName, groupName });
+      return true;
+    } catch (err) {
+      this.logger.warn({ err: err?.message, participant: userId }, 'No se pudo reanudar onboarding por DM');
+      return false;
+    }
   }
 
   async handleOnboardingStep({ pending, chatId, senderId, senderName, text }) {
