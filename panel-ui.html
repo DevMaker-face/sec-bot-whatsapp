@@ -581,6 +581,7 @@
     $$('#config-form [data-key]').forEach((el) => {
       const key = el.dataset.key;
       const type = el.dataset.type;
+      if (key === 'ALLOWED_GROUPS') return; // se maneja abajo con las tags
       if (type === 'bool') {
         const val = el.checked ? '1' : '0';
         if (val !== (state.configOriginal[key] ? '1' : '0')) updates[key] = val;
@@ -593,6 +594,22 @@
         }
       }
     });
+    // ALLOWED_GROUPS: recolectar de las tags visuales (input[name="allowed_groups"])
+    const allowedInputs = $$('#allowed-groups-tags input[name="allowed_groups"]');
+    if (allowedInputs.length) {
+      const vals = allowedInputs.map((i) => i.value).filter(Boolean);
+      const key = 'ALLOWED_GROUPS';
+      const orig = String(state.configOriginal[key] || '');
+      const nuevo = vals.join(',');
+      if (String(nuevo) !== orig) updates[key] = nuevo;
+    } else {
+      // Sin tags: si originalmente había grupos, se borraron todos
+      const hidden = $('#cfg-ALLOWED_GROUPS');
+      if (hidden && String(state.configOriginal['ALLOWED_GROUPS'] || '') !== '') {
+        updates['ALLOWED_GROUPS'] = '';
+      }
+    }
+
     if (!Object.keys(updates).length) { toast('No hay cambios para guardar.'); return; }
     try {
       const data = await api('/api/config', { method: 'PUT', body: { updates } });
