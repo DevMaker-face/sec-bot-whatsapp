@@ -367,6 +367,17 @@ function createPanelServer({
   if (!resolveBot()) throw new Error('El panel requiere una instancia del bot (o un accountManager/getBot)');
   const authToken = token || crypto.randomBytes(18).toString('hex');
   const generatedToken = !token;
+
+  // Si se generó un token aleatorio (no se definió PANEL_TOKEN), persístelo en .env
+  // para que no se pierda entre reinicios y el usuario pueda recuperarlo.
+  if (generatedToken) {
+    try {
+      updateEnvFile(envPath, { PANEL_TOKEN: authToken });
+      process.env.PANEL_TOKEN = authToken;
+    } catch (_) {
+      /* no crítico: el token seguirá funcionando en esta sesión */
+    }
+  }
   let boundUrl = '';
 
   const isAuthorized = (req, url) => {
@@ -517,6 +528,32 @@ function createPanelServer({
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/config/export') {
+        const items = configPayload();
+        const exportData = {};
+        for (const item of items) {
+          if (item.type === 'secret') continue; // nunca exportar secretos reales
+          exportData[item.key] = item.value;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          exportedAt: new Date().toISOString(),
+          config: exportData,
+          note: 'Los campos marcados como secretos (API keys, tokens, contraseñas) no se exportan por seguridad.'
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/config/import') {
+        const body = await readJsonBody(req);
+        if (!body || !body.config || typeof body.config !== 'object' || Array.isArray(body.config)) {
+          throw Object.assign(new Error('Se esperaba { config: { CLAVE: valor } }'), { status: 400 });
+        }
+        const result = await applyConfigUpdates({ updates: body.config });
+        sendJson(res, 200, { ok: true, imported: Object.keys(body.config).length, ...result });
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/control') {
         const body = await readJsonBody(req);
         const action = String(body.action || '');
@@ -662,6 +699,16 @@ function createPanelServer({
       const actualPort = addr && typeof addr === 'object' ? addr.port : port;
       const shownHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
       boundUrl = `http://${shownHost}:${actualPort}`;
+      console.log('');
+      console.log('╔═══════════════════════════════════════════════════════════════════╗');
+      console.log('║  PANEL DE CONTROL INSE AI                                        ║');
+      console.log('║  URL: ' + boundUrl + (generatedToken ? '  '.repeat(Math.max(0, 40 - boundUrl.length)) + '║' : '║'));
+      console.log('║  Token de acceso: ' + authToken + (generatedToken ? '  '.repeat(Math.max(0, 30 - authToken.length)) + '║' : '║'));
+      if (generatedToken) {
+        console.log('║  ⚠ El token se guardó en .env (PANEL_TOKEN) para no perderlo.   ║');
+      }
+      console.log('╚═══════════════════════════════════════════════════════════════════╝');
+      console.log('');
       return boundUrl;
     },
     async stop() {
