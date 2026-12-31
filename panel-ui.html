@@ -151,6 +151,8 @@
       <button data-tab="signals">Aprendizaje</button>
       <button data-tab="interactions">Interacciones</button>
       <button data-tab="logs">Registros</button>
+      <button data-tab="groups">Grupos</button>
+      <button data-tab="onboarding">Onboarding</button>
     </nav>
 
     <main>
@@ -247,6 +249,45 @@
           <pre class="logs" id="logs-view"></pre>
         </div>
       </section>
+
+      <!-- Grupos detectados automáticamente -->
+      <section data-panel="groups" class="hidden">
+        <div class="card">
+          <div class="toolbar">
+            <h2 style="margin:0">Grupos donde participa el bot</h2>
+            <div class="row-actions">
+              <button class="btn ghost sm" id="btn-refresh-groups">Actualizar</button>
+              <span class="muted" id="groups-count">0 grupos detectados</span>
+            </div>
+          </div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>ID del grupo</th><th>Nombre</th><th>Participantes</th><th>Se unió el</th><th>Última actividad</th></tr></thead>
+            <tbody id="groups-body"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- Onboarding pendiente por grupo -->
+      <section data-panel="onboarding" class="hidden">
+        <div class="card">
+          <div class="toolbar">
+            <h2 style="margin:0">Miembros con entrevista de onboarding pendiente</h2>
+            <div class="row-actions">
+              <label style="display:flex;align-items:center;gap:6px">
+                <span class="muted">Grupo:</span>
+                <input type="text" id="onboarding-chat" placeholder="ID del grupo (ej: 1203...@g.us)" class="muted" style="width:260px;background:var(--panel-2);border:1px solid var(--border);padding:6px 10px;border-radius:8px;color:var(--text)">
+              </label>
+              <button class="btn ghost sm" id="btn-refresh-onboarding">Cargar pendientes</button>
+              <span class="muted" id="onboarding-count">0 pendientes</span>
+            </div>
+          </div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Usuario</th><th>Estado</th><th>Paso</th><th>Actualizado</th></tr></thead>
+            <tbody id="onboarding-body"></tbody>
+          </table></div>
+          <p class="muted" style="margin-top:10px">Estados: <code>welcome_sent</code> (bienvenida enviada), <code>started</code> (entrevista iniciada por DM), <code>completed</code> (perfil creado), <code>cancelled</code> (usuario cerró la conversación).</p>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -265,6 +306,8 @@
     signals: [],
     interactions: [],
     logs: [],
+    groups: [],
+    onboardingPending: [],
     tab: 'overview',
     refreshTimer: null
   };
@@ -619,6 +662,81 @@
     renderLogs();
   }
 
+  // ------------------------------ Grupos ------------------------------
+
+  async function loadGroups() {
+    try {
+      const data = await api('/api/groups');
+      state.groups = data.groups || [];
+      renderGroups();
+    } catch (err) {
+      toast('No se pudieron cargar los grupos: ' + err.message, true);
+    }
+  }
+
+  function renderGroups() {
+    const count = state.groups.length;
+    $('#groups-count').textContent = count + ' grupo' + (count !== 1 ? 's' : '') + ' detectado' + (count !== 1 ? 's' : '');
+    if (!count) {
+      $('#groups-body').innerHTML = '<tr><td colspan="5" class="muted">Sin grupos detectados todavía. El bot los registra automáticamente cuando recibe mensajes o cambios de participantes.</td></tr>';
+      return;
+    }
+    $('#groups-body').innerHTML = state.groups.map((g) => {
+      const joined = g.joinedAt ? formatTime(g.joinedAt) : '—';
+      const activity = g.lastActivity ? formatTime(g.lastActivity) : '—';
+      return '<tr>' +
+        '<td><code>' + escapeHtml(g.id) + '</code></td>' +
+        '<td>' + escapeHtml(g.subject || 'Sin nombre') + '</td>' +
+        '<td>' + (g.participantCount != null ? escapeHtml(g.participantCount) : '—') + '</td>' +
+        '<td class="muted">' + escapeHtml(joined) + '</td>' +
+        '<td class="muted">' + escapeHtml(activity) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  // ------------------------------ Onboarding pendiente ------------------------------
+
+  async function loadOnboarding() {
+    const chatId = $('#onboarding-chat').value.trim();
+    if (!chatId) {
+      $('#onboarding-body').innerHTML = '<tr><td colspan="4" class="muted">Ingresa el ID del grupo para ver los miembros con onboarding pendiente.</td></tr>';
+      $('#onboarding-count').textContent = '—';
+      return;
+    }
+    try {
+      const data = await api('/api/onboarding/pending?chatId=' + encodeURIComponent(chatId));
+      state.onboardingPending = data.pending || [];
+      renderOnboarding();
+    } catch (err) {
+      toast('No se pudo cargar el onboarding: ' + err.message, true);
+    }
+  }
+
+  function renderOnboarding() {
+    const count = state.onboardingPending.length;
+    $('#onboarding-count').textContent = count + ' pendiente' + (count !== 1 ? 's' : '');
+    if (!count) {
+      $('#onboarding-body').innerHTML = '<tr><td colspan="4" class="muted">Sin miembros pendientes de onboarding en este grupo.</td></tr>';
+      return;
+    }
+    const statusLabels = {
+      pending: 'Pendiente',
+      welcome_sent: 'Bienvenida enviada',
+      started: 'Entrevista iniciada',
+      completed: 'Completado',
+      cancelled: 'Cancelado'
+    };
+    $('#onboarding-body').innerHTML = state.onboardingPending.map((m) => {
+      const updated = m.updatedAt ? formatTime(m.updatedAt) : '—';
+      return '<tr>' +
+        '<td><code>' + escapeHtml(m.userId) + '</code></td>' +
+        '<td><span class="badge">' + escapeHtml(statusLabels[m.status] || m.status) + '</span></td>' +
+        '<td>' + (m.step != null ? escapeHtml(m.step) : '—') + '</td>' +
+        '<td class="muted">' + escapeHtml(updated) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
   // ------------------------------ Navegación ------------------------------
 
   async function switchTab(tab) {
@@ -632,6 +750,8 @@
       else if (tab === 'signals') await loadSignals();
       else if (tab === 'interactions') await loadInteractions();
       else if (tab === 'logs') await loadLogs();
+      else if (tab === 'groups') await loadGroups();
+      else if (tab === 'onboarding') await loadOnboarding();
     } catch (err) {
       if (err.unauthorized) showLogin('Tu token no es válido o expiró.');
       else toast('No se pudo cargar la sección: ' + err.message, true);
@@ -719,6 +839,8 @@
 
     $('#btn-refresh-interactions').addEventListener('click', () => loadInteractions().then(() => toast('Interacciones actualizadas.')).catch((e) => toast(e.message, true)));
     $('#btn-refresh-logs').addEventListener('click', () => loadLogs().catch((e) => toast(e.message, true)));
+    $('#btn-refresh-groups').addEventListener('click', () => loadGroups().then(() => toast('Grupos actualizados.')).catch((e) => toast(e.message, true)));
+    $('#btn-refresh-onboarding').addEventListener('click', () => loadOnboarding().then(() => toast('Onboarding actualizado.')).catch((e) => toast(e.message, true)));
 
     setInterval(() => {
       if (state.tab === 'logs' && $('#logs-autorefresh').checked && state.token) loadLogs().catch(() => {});

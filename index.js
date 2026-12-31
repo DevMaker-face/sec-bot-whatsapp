@@ -305,6 +305,8 @@ class InseBot {
     this.recentJoins = new Map(); // chatId -> [{ userId, ts, awarded }]
     this.reactionPointsSeen = new Map(); // `${chatId}:${targetId}:${reactorId}` -> ts
     this.lidToPhone = new Map(); // lidJid -> phoneJid
+    // Grupos donde participa el bot (detectado automáticamente, sin que el admin los registre)
+    this.groupsTracker = new Map(); // chatId -> { subject, participantCount, joinedAt, lastActivity }
     this.sentMessages = new Map(); // messageId -> { key, message, ts } (para getMessage / retry receipts)
     this.sendQueue = Promise.resolve();
     this.lastSendAt = 0;
@@ -320,6 +322,10 @@ class InseBot {
     this.pendingIntents = new Map(); // chatId -> Map(id -> pregunta en espera de respuesta humana)
     this.ignoredIntents = new Map(); // chatId -> [{ userId, text, threadId, ts }] (mensajes evaluados que no se respondieron)
     this.lastIntentReply = new Map(); // chatId -> { userId, text, ts } (última respuesta proactiva por intención)
+    // Rastreador de estado de onboarding por miembro y grupo.
+    // Clave: "${chatId}:${userId}" -> { status, step, startedAt, groupName }
+    // status: 'pending' | 'welcome_sent' | 'started' | 'completed' | 'cancelled'
+    this.onboardingTracker = new Map();
     this._learnedCache = null; // caché de señales aprendidas { ts, rows }
     this.pruneTimer = null;
     this.reconnectTimer = null;
@@ -897,6 +903,8 @@ class InseBot {
 
     const isGroup = isGroupJid(chatId);
     if (isGroup && this.config.allowedGroups.length && !this.config.allowedGroups.includes(chatId)) return;
+
+    if (isGroup) this.trackGroup(chatId);
 
     const content = unwrapContent(msg.message);
     if (!content) return;
@@ -2319,6 +2327,68 @@ class InseBot {
     }
   }
 
+  // ---------- Rastreador de estado de onboarding y grupos ----------
+
+  /** Clave de almacenamiento para el onboarding de un miembro en un grupo. */
+  _onboardingKey(chatId, userId) {
+    return `${chatId}:${userId}`;
+  }
+
+  /** Devuelve el estado actual de onboarding de un miembro en un grupo. */
+  getOnboardingStatus(chatId, userId) {
+    return this.onboardingTracker.get(this._onboardingKey(chatId, userId)) || null;
+  }
+
+  /** Establece/actualiza el estado de onboarding de un miembro. */
+  setOnboardingStatus(chatId, userId, status, step = null, groupName = null) {
+    const key = this._onboardingKey(chatId, userId);
+    const now = Date.now();
+    const entry = {
+      status, // 'pending' | 'welcome_sent' | 'started' | 'completed' | 'cancelled'
+      step: step ?? null,
+      groupName: groupName ?? null,
+      updatedAt: now
+    };
+    const prev = this.onboardingTracker.get(key);
+    if (prev && !entry.startedAt) entry.startedAt = prev.startedAt;
+    if (status === 'started' && (!prev || !prev.startedAt)) entry.startedAt = now;
+    this.onboardingTracker.set(key, entry);
+    return entry;
+  }
+
+  /** Lista los miembros de un grupo que aún no han completado el onboarding. */
+  getPendingOnboarding(chatId) {
+    const pending = [];
+    const prefix = `${chatId}:`;
+    for (const [key, entry] of this.onboardingTracker) {
+      if (key.startsWith(prefix) && entry.status !== 'completed' && entry.status !== 'cancelled') {
+        const userId = key.slice(prefix.length);
+        pending.push({ userId, ...entry });
+      }
+    }
+    return pending;
+  }
+
+  /** Registra un grupo donde participa el bot (detectado automáticamente). */
+  trackGroup(chatId, subject, participantCount = null) {
+    const now = Date.now();
+    const prev = this.groupsTracker.get(chatId);
+    this.groupsTracker.set(chatId, {
+      subject: subject || 'Sin nombre',
+      participantCount: participantCount ?? (prev ? prev.participantCount : null),
+      joinedAt: prev ? prev.joinedAt : now,
+      lastActivity: now
+    });
+  }
+
+  /** Devuelve todos los grupos donde participa el bot (rastreado automáticamente). */
+  getParticipatingGroups() {
+    return Array.from(this.groupsTracker.entries()).map(([chatId, info]) => ({
+      id: chatId,
+      ...info
+    }));
+  }
+
   // ---------- Onboarding de nuevos miembros ----------
 
   async startOnboardingDM({ userId, senderName, groupName }) {
@@ -2329,6 +2399,8 @@ class InseBot {
         userId,
         `¡Hola de nuevo${existing.name ? ' ' + existing.name : ''}! 👋 Ya tienes tu perfil profesional registrado en INSE AI. Pídeme lo que necesites en tus palabras (o escribe *!menu*), y si quieres ofrecer tus servicios dime «quiero registrarme como proveedor».`
       );
+      // Marcar como completado si ya tiene perfil
+      // (se asume que el grupo es el último conocido; se deja el registro previo si existe)
       return;
     }
     await this.db.upsertProfile(userId, { onboarding_step: 0, onboarding_complete: 0 });
@@ -2349,6 +2421,7 @@ class InseBot {
   async endOnboardingEarly({ chatId, senderId, senderName, text, profile, response }) {
     await this.db.setPending(senderId, null);
     await this.logFlowReply({ chatId, senderId, senderName, message: text, response, topic: 'onboarding' });
+    this.setOnboardingStatus(chatId, senderId, 'cancelled', null, null);
     void profile;
   }
 
@@ -2418,6 +2491,9 @@ class InseBot {
       await this.db
         .addVoltios({ userId: senderId, name: profile.name || senderName, points: 5 })
         .catch((err) => this.logger.warn({ err: err?.message }, 'Error sumando voltios por perfil'));
+
+      // Marcar onboarding como completado (perfil creado)
+      this.setOnboardingStatus(chatId, senderId, 'completed', 4, null);
 
       const bits = [
         profile.certification && `certificación ${profile.certification}`,
@@ -3154,6 +3230,10 @@ class InseBot {
 
     for (const raw of participants) {
       const p = normalizeJid(raw);
+
+      // Registrar el grupo automáticamente (el bot está presente si recibe este evento)
+      this.trackGroup(chatId, groupName);
+
       if (!p || this.botJidsList().includes(p)) continue;
 
       joins.push({ userId: p, ts: Date.now(), awarded: false });
@@ -3175,9 +3255,14 @@ class InseBot {
         this.logger.warn({ err: err?.message }, 'No se pudo enviar la bienvenida');
       }
 
+      // Rastreamos que se envió la bienvenida a este miembro
+      this.setOnboardingStatus(chatId, p, 'welcome_sent', 0, groupName);
+
       if (this.config.welcomeDm && this.config.onboardingOnAdd) {
         try {
           await this.startOnboardingDM({ userId: p, senderName: '', groupName });
+          // Marcar que se inició la entrevista por DM
+          this.setOnboardingStatus(chatId, p, 'started', 0, groupName);
         } catch (err) {
           this.logger.warn({ err: err?.message, participant: p }, 'No se pudo iniciar el onboarding por DM');
         }

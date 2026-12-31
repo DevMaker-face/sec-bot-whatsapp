@@ -661,6 +661,27 @@ function createPanelServer({
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/groups') {
+        const b = resolveBot();
+        let groups = [];
+        if (b && typeof b.getParticipatingGroups === 'function') {
+          groups = b.getParticipatingGroups();
+        }
+        sendJson(res, 200, { ok: true, groups, count: groups.length });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/onboarding/pending') {
+        const b = resolveBot();
+        const chatId = url.searchParams.get('chatId') || '';
+        let pending = [];
+        if (b && typeof b.getPendingOnboarding === 'function' && chatId) {
+          pending = b.getPendingOnboarding(chatId);
+        }
+        sendJson(res, 200, { ok: true, chatId, pending, count: pending.length });
+        return;
+      }
+
       sendJson(res, 404, { ok: false, error: 'Ruta no encontrada' });
     } catch (err) {
       const status = Number(err?.status) || 500;
