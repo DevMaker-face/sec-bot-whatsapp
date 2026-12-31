@@ -331,6 +331,7 @@ class InseBot {
     this.connectedAt = null;
     this.startedAt = Date.now();
     this.ignoreCloseCount = 0; // cierres provocados por reconexión manual
+    this.disconnectReason = null; // DisconnectReason de Baileys (se carga en connect())
   }
 
   // ------------------------- Sesión WhatsApp -------------------------
@@ -344,8 +345,9 @@ class InseBot {
 
   async connect() {
     this.connectionState = 'connecting';
-    const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, Browsers, makeCacheableSignalKeyStore } =
+    const { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason, Browsers, makeCacheableSignalKeyStore } =
       await loadBaileys();
+    this.disconnectReason = DisconnectReason;
     const { state, saveCreds } = await useMultiFileAuthState(this.config.sessionsDir);
     let version;
     try {
@@ -429,7 +431,7 @@ class InseBot {
       this.connectionState = 'closed';
       this.connectedAt = null;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = statusCode === DisconnectReason?.loggedOut || statusCode === 401;
+      const loggedOut = statusCode === this.disconnectReason?.loggedOut || statusCode === 401;
       // Cierre provocado por una reconexión manual desde el panel: no reintentar.
       if (this.ignoreCloseCount > 0) {
         this.ignoreCloseCount--;
@@ -446,7 +448,7 @@ class InseBot {
       if (this.stopped) return;
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       // Backoff exponencial con jitter (máx 60 s) para no martillar WhatsApp si el corte persiste
-      const restartRequired = statusCode === 515 || statusCode === DisconnectReason?.restartRequired;
+      const restartRequired = statusCode === 515 || statusCode === this.disconnectReason?.restartRequired;
       const delay = restartRequired
         ? 1000
         : Math.min(60000, 2000 * Math.pow(2, Math.min(this.reconnectAttempt++, 5))) + Math.floor(Math.random() * 800);
